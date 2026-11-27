@@ -41,7 +41,7 @@ from msui.resources import copy_assets
 from msui.shell import run
 from msui.testing import SmokeDriver
 
-__version__ = "1.7.0"
+__version__ = "1.7.1"
 
 # 本工具的 id，与 miniprog.toml 的 id 一字不差：单实例锁按它建（手动那条路与
 # 无头那条路必须用同一个值，否则两条路各锁各的，等于没锁）。

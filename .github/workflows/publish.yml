@@ -4,12 +4,18 @@
 # 两层 tag 别记混：本仓打的 tag 是纯版本号 v1.0.0；发布仓的 <id>-v1.0.0 由下面
 # Publish 步骤自动拼。打错成 <id>-v... 的话 CI 静默不触发，连失败记录都没有。
 # 另外两个硬前提（契约 §2/§4）：仓根要有 requirements.txt（Install deps 要用）、
-# 仓里要配 secret DIST_PUBLISH_TOKEN（跨仓发 release 要用，GITHUB_TOKEN 不够）。
+# 仓里要配 secret DIST_PUBLISH_TOKEN（跨仓发 release 要用，GITHUB_TOKEN 不够；
+# 维护者在 MSLaunchpad 仓里跑 mslaunchpad-sync-dist-token --apply 自动补配，见契约 §4）。
+#
+# **发出去的是测试版**（MSLaunchpad#333）：建 release 时带 --prerelease（预发布标记）。维护者签 catalog 之后，
+# 只有开了客户端「开发者模式」开关的电脑能收到，业务电脑照旧用正式版；维护者在真实环境测完，
+# 在 MSLaunchpad 仓里跑 mslaunchpad-promote <id> <版本> 转正（去掉标记 + 重签 catalog，不重新打包），
+# 业务电脑下次打开才收到。测试没过就不转正，修好后发一个更高版本的测试版（见接入契约 §4、§4.6）。
+# 想照旧直接发正式版，去掉下面 gh release create 那行的 --prerelease 即可。
 #
 # CI 到「发到发布仓」为止就结束了，**不生成、也不触发生成 catalog.json**：
-# catalog 要用 Ed25519 私钥签名，而私钥只在维护者本机、绝不进 CI Secret。
-# 维护者看到这个 workflow 跑绿之后，在自己机器上跑一次 `mslaunchpad-publish`
-# （见接入契约 §4.1），catalog 才会更新，业务端下次打开总程序就同步到。
+# catalog 要用 Ed25519 私钥签名，而私钥只在维护者本机、绝不进 CI Secret，由维护者在本机签
+# （mslaunchpad-publish，见接入契约 §4.1）。
 name: publish
 
 on:
@@ -82,10 +88,12 @@ jobs:
           $ver = "${{ github.ref_name }}".TrimStart("v")
           $tag = "$env:TOOL_ID-v$ver"
           gh release create $tag "$env:TOOL_ID-$ver.zip" "$env:TOOL_ID-$ver.zip.sha256" "miniprog.toml" `
-            --repo ${{ env.DIST_REPO }} --title $tag --notes "auto-published"
+            --repo ${{ env.DIST_REPO }} --title $tag --notes "auto-published" --prerelease
 
-      - name: 下一步（人工）
+      - name: 下一步（签 catalog → 测试 → 转正）
         shell: pwsh
         run: |
-          Write-Host "产物已发到 ${{ env.DIST_REPO }}。"
-          Write-Host "catalog 尚未更新——维护者需在本机跑：mslaunchpad-publish --dry-run 确认后再 mslaunchpad-publish。"
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          Write-Host "产物已发到 ${{ env.DIST_REPO }}，带预发布标记：这是测试版。"
+          Write-Host "维护者签 catalog（mslaunchpad-publish）后，只有开了「开发者模式」的电脑能收到，业务电脑不受影响。"
+          Write-Host "在真实环境测完后，维护者在 MSLaunchpad 仓里运行 mslaunchpad-promote $env:TOOL_ID $ver 转正，业务电脑下次打开才收到。"

@@ -50,11 +50,16 @@ APP_SMOKE=1 .venv/bin/python counter.py   # 隐藏冒烟（不上屏）
 
 ## 发版清单
 
-1. 改 `counter.py` 里的 `__version__` 常量与 `CLICK_INCREMENT` 常量。
+1. 改 `counter.py` 里的 `__version__` 常量（`tests/test_counter.py` 的版本断言一起改）；
+   想让新版本在界面上一眼可辨时，再改 `CLICK_INCREMENT` 常量。
 2. `git commit`。
 3. 打 tag，格式 **`v<版本号>`**（如 `v1.3.0`），`git push` 该 tag 触发 CI。
    注意这是**本仓**的 tag；发布仓那边形如 `counter-v1.3.0` 的 release 标签
    由 CI 自动拼出来，不用你管（两层格式别混，接入契约 §2 写了）。
-4. CI 跑绿、产物发到发布仓后，**提醒维护者**在本机补跑一次
-   `mslaunchpad-publish`（先 `--dry-run` 看一眼再真发）——CI 只把产物传到
-   发布仓，不会自动更新 catalog，业务端要等 catalog 刷新才能看到新版本。
+4. CI 建 release 时一律带预发布标记，发出去的是**测试版**（接入契约 §4）。CI 跑绿、
+   产物发到发布仓后，**提醒维护者**在本机签 catalog（`mslaunchpad-publish`，先
+   `--dry-run` 看一眼再真发）——CI 不会自动更新 catalog。签完只有开了「开发者模式」
+   的电脑能收到这个测试版，业务电脑不变。
+5. 维护者在真实环境测完，在 MSLaunchpad 仓里跑 `mslaunchpad-promote counter <版本>`
+   转正（去掉预发布标记、重签 catalog，不重新打包，接入契约 §4.6），业务电脑下次打开
+   才收到。测试没过就不转正，修好后发一个更高版本的测试版。
