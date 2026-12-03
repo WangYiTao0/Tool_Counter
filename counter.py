@@ -349,12 +349,14 @@ def make_smoke_script(api: CounterApi, serve_dir: Path):
             " const err = document.getElementById('error');"
             " const txt = document.getElementById('error-text');"
             " const btn = document.getElementById('retry');"
-            " return err && txt && btn && getComputedStyle(err).display !== 'none'"
+            " const add = document.getElementById('add');"
+            " return err && txt && btn && add && getComputedStyle(err).display !== 'none'"
             "   && txt.textContent.trim().length > 0 && btn.textContent === '同步状态'"
+            "   && add.disabled && !btn.disabled"
             "   ? 'shown' : 'hidden'; })()",
             "shown",
         )
-        drive.check(err_shown == "shown", f"click 异常时应展示内联错误条与同步入口，实测 {err_shown!r}")
+        drive.check(err_shown == "shown", f"click 异常时应展示内联错误条、禁用 #add 并开放同步入口，实测 {err_shown!r}")
 
         window.evaluate_js(
             "(() => {"
@@ -368,11 +370,12 @@ def make_smoke_script(api: CounterApi, serve_dir: Path):
             "(() => {"
             " const err = document.getElementById('error');"
             " const cnt = document.getElementById('count');"
-            " return err && cnt && getComputedStyle(err).display === 'none'"
+            " const add = document.getElementById('add');"
+            " return err && cnt && add && getComputedStyle(err).display === 'none' && !add.disabled"
             f"   && cnt.textContent === '{2 * CLICK_INCREMENT}' ? 'recovered' : cnt.textContent; }})()",
             "recovered",
         )
-        drive.check(recovered == "recovered", f"点击同步状态后应恢复权威计数并隐藏错误条，实测 {recovered!r}")
+        drive.check(recovered == "recovered", f"点击同步状态后应恢复权威计数、隐藏错误条并重新启用 #add，实测 {recovered!r}")
         replays = window.evaluate_js("window.__clickReplays")
         drive.check(replays == 0, f"同步恢复不应重放 click，实测重放次数 {replays!r}")
         python_after_sync = api.get_state()["data"]["count"]
@@ -433,11 +436,12 @@ def make_smoke_script(api: CounterApi, serve_dir: Path):
             "(() => {"
             " const err = document.getElementById('error');"
             " const cnt = document.getElementById('count');"
-            " return err && getComputedStyle(err).display !== 'none'"
+            " const add = document.getElementById('add');"
+            " return err && add && getComputedStyle(err).display !== 'none' && add.disabled"
             f"   && cnt.textContent === '{3 * CLICK_INCREMENT}' ? 'rejected' : cnt.textContent; }})()",
             "rejected",
         )
-        drive.check(bad_payload == "rejected", f"非法载荷（busy='false'）应进入错误恢复流，实测 {bad_payload!r}")
+        drive.check(bad_payload == "rejected", f"非法载荷（busy='false'）应进入待同步错误态并禁用 #add，实测 {bad_payload!r}")
 
         window.evaluate_js(
             "(() => {"
@@ -454,11 +458,12 @@ def make_smoke_script(api: CounterApi, serve_dir: Path):
             window,
             "(() => {"
             " const err = document.getElementById('error');"
-            " return err && getComputedStyle(err).display === 'none' && window.__busyGetCalls === 2"
-            "   ? 'backed-off' : 'calls:' + window.__busyGetCalls; })()",
+            " const add = document.getElementById('add');"
+            " return err && add && getComputedStyle(err).display === 'none' && !add.disabled"
+            "   && window.__busyGetCalls === 2 ? 'backed-off' : 'calls:' + window.__busyGetCalls; })()",
             "backed-off",
         )
-        drive.check(backoff_ok == "backed-off", f"get_state 遇 busy:true 应短退避自动恢复，实测 {backoff_ok!r}")
+        drive.check(backoff_ok == "backed-off", f"get_state 遇 busy:true 应短退避自动恢复并重新启用 #add，实测 {backoff_ok!r}")
 
         window.evaluate_js(
             "(() => {"

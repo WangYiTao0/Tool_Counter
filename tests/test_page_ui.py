@@ -87,6 +87,10 @@ def test_inline_error_notice_and_retry_button_present():
 
 def test_layout_css_covers_focus_and_overflow_guards():
     rules = _parse_css_rules((PAGES / "layout.css").read_text(encoding="utf-8"))
+    visible_outline_re = re.compile(
+        r"^[1-9]\d*(?:\.\d+)?px\s+(?:solid|dashed|dotted|double)\s+var\(--[a-z0-9-]+\)$"
+    )
+    valid_offset_re = re.compile(r"^-?[1-9]\d*(?:\.\d+)?(?:px|rem|em)$")
 
     for focus_sel in (
         ".theme-toggle:focus-visible",
@@ -95,12 +99,14 @@ def test_layout_css_covers_focus_and_overflow_guards():
     ):
         assert focus_sel in rules, f"pages/layout.css 缺少焦点规则块：{focus_sel}"
         decls = rules[focus_sel]
-        outline = decls.get("outline", "").lower()
-        assert outline and outline not in ("none", "0") and not outline.startswith("0 "), (
-            f"{focus_sel} 必须声明可见的非 none outline，实测 {outline!r}"
+        outline = decls.get("outline", "")
+        assert visible_outline_re.fullmatch(outline), (
+            f"{focus_sel} 必须声明可见线型与 token 色的 outline（如 '2px solid var(--info)'），实测 {outline!r}"
         )
         offset = decls.get("outline-offset", "")
-        assert offset, f"{focus_sel} 必须声明 outline-offset"
+        assert valid_offset_re.fullmatch(offset), (
+            f"{focus_sel} 必须声明合法非零长度的 outline-offset（如 '2px'），实测 {offset!r}"
+        )
 
     assert ".counter-title" in rules and rules[".counter-title"].get("padding-right"), (
         ".counter-title 必须声明右侧避让内边距"
