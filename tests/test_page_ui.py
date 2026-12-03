@@ -3,8 +3,26 @@ from __future__ import annotations
 
 from html.parser import HTMLParser
 from pathlib import Path
+import re
 
 PAGES = Path(__file__).resolve().parent.parent / "pages"
+
+
+def _parse_css_rules(css_text: str) -> dict[str, dict[str, str]]:
+    """解析顶层 CSS 规则块为 {选择器: {属性名: 属性值}}（去注释后逐块提取）。"""
+    stripped = re.sub(r"/\*.*?\*/", "", css_text, flags=re.S)
+    rules: dict[str, dict[str, str]] = {}
+    for match in re.finditer(r"([^{}]+)\{([^{}]*)\}", stripped):
+        selectors = [s.strip() for s in match.group(1).split(",") if s.strip()]
+        decls: dict[str, str] = {}
+        for item in match.group(2).split(";"):
+            if ":" not in item:
+                continue
+            prop, val = item.split(":", 1)
+            decls[prop.strip().lower()] = val.strip()
+        for sel in selectors:
+            rules.setdefault(sel, {}).update(decls)
+    return rules
 
 
 class _TagCollector(HTMLParser):
@@ -68,13 +86,25 @@ def test_inline_error_notice_and_retry_button_present():
 
 
 def test_layout_css_covers_focus_and_overflow_guards():
-    css = (PAGES / "layout.css").read_text(encoding="utf-8")
-    for required in (
+    rules = _parse_css_rules((PAGES / "layout.css").read_text(encoding="utf-8"))
+
+    for focus_sel in (
         ".theme-toggle:focus-visible",
         ".counter-action:focus-visible",
         ".error-retry:focus-visible",
-        ".counter-title",
-        ".counter-readout",
-        "overflow-wrap: anywhere",
     ):
-        assert required in css, f"pages/layout.css 缺少预期规则：{required}"
+        assert focus_sel in rules, f"pages/layout.css 缺少焦点规则块：{focus_sel}"
+        decls = rules[focus_sel]
+        outline = decls.get("outline", "").lower()
+        assert outline and outline not in ("none", "0") and not outline.startswith("0 "), (
+            f"{focus_sel} 必须声明可见的非 none outline，实测 {outline!r}"
+        )
+        offset = decls.get("outline-offset", "")
+        assert offset, f"{focus_sel} 必须声明 outline-offset"
+
+    assert ".counter-title" in rules and rules[".counter-title"].get("padding-right"), (
+        ".counter-title 必须声明右侧避让内边距"
+    )
+    assert rules.get(".counter-readout", {}).get("overflow-wrap") == "anywhere", (
+        ".counter-readout 必须声明 overflow-wrap: anywhere"
+    )

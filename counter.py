@@ -289,7 +289,7 @@ def make_smoke_script(api: CounterApi, serve_dir: Path):
         )
         drive.check(a11y == "ok", f"无障碍状态与主按钮尺寸不达标，实测 {a11y!r}")
 
-        # 窄窗（min_size 460×360）与超长计数不横向溢出、标题不与右上角主题按钮重叠
+        # 窄窗（min_size 460×360）与超长计数不横向溢出、标题实际文字矩形与右上角主题按钮不相交
         window.resize(460, 360)
         narrow = drive.wait_js(
             window,
@@ -299,23 +299,47 @@ def make_smoke_script(api: CounterApi, serve_dir: Path):
             " const btn = document.querySelector('[data-theme-toggle]');"
             " const cnt = document.getElementById('count');"
             " if (!h1 || !btn || !cnt) return 'missing';"
-            " const saved = cnt.textContent;"
-            " cnt.textContent = '999999999999999999999';"
-            " const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth;"
-            " cnt.textContent = saved;"
-            " if (overflow) return 'overflow';"
-            " const padRight = parseFloat(getComputedStyle(h1).paddingRight);"
-            " return padRight >= 24 ? 'fit' : 'pad:' + padRight; })()",
+            " const savedCnt = cnt.textContent;"
+            " const savedTitle = h1.textContent;"
+            " const intersects = (a, b) =>"
+            "   !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);"
+            " const checkTitleRects = () => {"
+            "   const range = document.createRange();"
+            "   range.selectNodeContents(h1);"
+            "   const br = btn.getBoundingClientRect();"
+            "   const rects = [...range.getClientRects()];"
+            "   if (!rects.length) return 'no-title-rect';"
+            "   return rects.some((r) => intersects(r, br)) ? 'title-overlap' : 'ok';"
+            " };"
+            " try {"
+            "   cnt.textContent = '999999999999999999999';"
+            "   if (document.documentElement.scrollWidth > document.documentElement.clientWidth)"
+            "     return 'overflow';"
+            "   const shortRes = checkTitleRects();"
+            "   if (shortRes !== 'ok') return 'short:' + shortRes;"
+            "   h1.textContent = '计数器与共享底座联调测试超长标题示例用于验证窄窗避让';"
+            "   const longRes = checkTitleRects();"
+            "   if (longRes !== 'ok') return 'long:' + longRes;"
+            "   return 'fit';"
+            " } finally {"
+            "   cnt.textContent = savedCnt;"
+            "   h1.textContent = savedTitle;"
+            " } })()",
             "fit",
         )
-        drive.check(narrow == "fit", f"窄窗防溢出与标题避让未达标，实测 {narrow!r}")
+        drive.check(narrow == "fit", f"窄窗防溢出与标题文字避让未达标，实测 {narrow!r}")
         window.resize(560, 520)
 
-        # 桥异常兜底与重试恢复：模拟一次 click 失败 → 展示内联 .notice.error → 点「重试」恢复并累加
+        # 桥异常兜底与幂等恢复：模拟 click 在后端已累加但回包异常 → 展示错误条 →
+        # 点「同步状态」只调幂等 get_state 恢复权威值（绝不重放 click 双倍累加）
         window.evaluate_js(
             "(() => {"
             " window.__origClick = window.pywebview.api.click;"
-            " window.pywebview.api.click = () => Promise.reject(new Error('smoke-simulated'));"
+            " window.__origGetState = window.pywebview.api.get_state;"
+            " window.pywebview.api.click = async () => {"
+            "   await window.__origClick();"
+            "   throw new Error('smoke-simulated-after-mutate');"
+            " };"
             " document.getElementById('add').click();"
             "})()"
         )
@@ -324,16 +348,18 @@ def make_smoke_script(api: CounterApi, serve_dir: Path):
             "(() => {"
             " const err = document.getElementById('error');"
             " const txt = document.getElementById('error-text');"
-            " return err && txt && getComputedStyle(err).display !== 'none' && txt.textContent.trim().length > 0"
+            " const btn = document.getElementById('retry');"
+            " return err && txt && btn && getComputedStyle(err).display !== 'none'"
+            "   && txt.textContent.trim().length > 0 && btn.textContent === '同步状态'"
             "   ? 'shown' : 'hidden'; })()",
             "shown",
         )
-        drive.check(err_shown == "shown", f"桥异常时应展示内联错误提示条，实测 {err_shown!r}")
+        drive.check(err_shown == "shown", f"click 异常时应展示内联错误条与同步入口，实测 {err_shown!r}")
 
         window.evaluate_js(
             "(() => {"
-            " window.pywebview.api.click = window.__origClick;"
-            " delete window.__origClick;"
+            " window.__clickReplays = 0;"
+            " window.pywebview.api.click = () => { window.__clickReplays += 1; return window.__origClick(); };"
             " document.getElementById('retry').click();"
             "})()"
         )
@@ -346,7 +372,103 @@ def make_smoke_script(api: CounterApi, serve_dir: Path):
             f"   && cnt.textContent === '{2 * CLICK_INCREMENT}' ? 'recovered' : cnt.textContent; }})()",
             "recovered",
         )
-        drive.check(recovered == "recovered", f"点击重试后应恢复计数并隐藏错误提示，实测 {recovered!r}")
+        drive.check(recovered == "recovered", f"点击同步状态后应恢复权威计数并隐藏错误条，实测 {recovered!r}")
+        replays = window.evaluate_js("window.__clickReplays")
+        drive.check(replays == 0, f"同步恢复不应重放 click，实测重放次数 {replays!r}")
+        python_after_sync = api.get_state()["data"]["count"]
+        drive.check(
+            python_after_sync == 2 * CLICK_INCREMENT,
+            f"同步恢复后 Python 侧计数应保持 {2 * CLICK_INCREMENT}（无双倍累加），实测 {python_after_sync}",
+        )
+
+        # 共享在途互斥：在途时 #add 与 #retry 同被禁用，期间重复点击被拦下，完成后释放
+        window.evaluate_js(
+            "(() => {"
+            " window.__deferredCalls = 0;"
+            " window.pywebview.api.click = () => {"
+            "   window.__deferredCalls += 1;"
+            "   return new Promise((resolve) => { window.__resolveDeferred = resolve; });"
+            " };"
+            " document.getElementById('add').click();"
+            " document.getElementById('add').click();"
+            "})()"
+        )
+        mutex_state = drive.wait_js(
+            window,
+            "(() => {"
+            " const add = document.getElementById('add');"
+            " const retry = document.getElementById('retry');"
+            " return add.disabled && retry.disabled && window.__deferredCalls === 1 ? 'locked' : 'open'; })()",
+            "locked",
+        )
+        drive.check(mutex_state == "locked", f"请求在途时应共享禁用 #add 与 #retry，实测 {mutex_state!r}")
+
+        window.evaluate_js(
+            "(() => {"
+            " window.__origClick().then((res) => window.__resolveDeferred(res));"
+            "})()"
+        )
+        unlocked = drive.wait_js(
+            window,
+            "(() => {"
+            " const add = document.getElementById('add');"
+            " const retry = document.getElementById('retry');"
+            " const cnt = document.getElementById('count');"
+            " return !add.disabled && !retry.disabled"
+            f"   && cnt.textContent === '{3 * CLICK_INCREMENT}' ? 'unlocked' : 'stuck'; }})()",
+            "unlocked",
+        )
+        drive.check(unlocked == "unlocked", f"请求完成后应释放互斥锁并更新读数，实测 {unlocked!r}")
+
+        # 严格载荷校验 + get_state busy 短退避恢复：
+        # busy="false" 字符串应视为非法载荷进入错误流；随后 get_state 首次回 busy:true 应退避恢复
+        window.evaluate_js(
+            "(() => {"
+            " window.pywebview.api.click = () => Promise.resolve({ busy: 'false', data: { count: 999, increment: 3 } });"
+            " document.getElementById('add').click();"
+            "})()"
+        )
+        bad_payload = drive.wait_js(
+            window,
+            "(() => {"
+            " const err = document.getElementById('error');"
+            " const cnt = document.getElementById('count');"
+            " return err && getComputedStyle(err).display !== 'none'"
+            f"   && cnt.textContent === '{3 * CLICK_INCREMENT}' ? 'rejected' : cnt.textContent; }})()",
+            "rejected",
+        )
+        drive.check(bad_payload == "rejected", f"非法载荷（busy='false'）应进入错误恢复流，实测 {bad_payload!r}")
+
+        window.evaluate_js(
+            "(() => {"
+            " window.__busyGetCalls = 0;"
+            " window.pywebview.api.get_state = () => {"
+            "   window.__busyGetCalls += 1;"
+            "   if (window.__busyGetCalls === 1) return Promise.resolve({ busy: true });"
+            "   return window.__origGetState();"
+            " };"
+            " document.getElementById('retry').click();"
+            "})()"
+        )
+        backoff_ok = drive.wait_js(
+            window,
+            "(() => {"
+            " const err = document.getElementById('error');"
+            " return err && getComputedStyle(err).display === 'none' && window.__busyGetCalls === 2"
+            "   ? 'backed-off' : 'calls:' + window.__busyGetCalls; })()",
+            "backed-off",
+        )
+        drive.check(backoff_ok == "backed-off", f"get_state 遇 busy:true 应短退避自动恢复，实测 {backoff_ok!r}")
+
+        window.evaluate_js(
+            "(() => {"
+            " window.pywebview.api.click = window.__origClick;"
+            " window.pywebview.api.get_state = window.__origGetState;"
+            " delete window.__origClick; delete window.__origGetState;"
+            " delete window.__clickReplays; delete window.__deferredCalls;"
+            " delete window.__resolveDeferred; delete window.__busyGetCalls;"
+            "})()"
+        )
 
         print(
             f"冒烟：title={window.title!r} 显示={shown!r} 横幅={banner!r}"

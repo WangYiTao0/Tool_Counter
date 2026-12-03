@@ -52,64 +52,140 @@
     const errorEl = document.getElementById("error");
     const errorTextEl = document.getElementById("error-text");
     const retryBtn = document.getElementById("retry");
-    let lastFailedAction = null;
+
+    const READY_TIMEOUT_MS = 5000;
+    const INIT_BUSY_DELAYS_MS = [80, 160, 320];
+
+    let ready = false;
+    let inFlight = false;
+    let initTimer = null;
+    let backoffTimer = null;
+
+    function clearTimers() {
+      if (initTimer !== null) {
+        clearTimeout(initTimer);
+        initTimer = null;
+      }
+      if (backoffTimer !== null) {
+        clearTimeout(backoffTimer);
+        backoffTimer = null;
+      }
+    }
+
+    function syncControls() {
+      addBtn.disabled = !ready || inFlight;
+      retryBtn.disabled = inFlight;
+    }
 
     function clearError() {
-      lastFailedAction = null;
       errorEl.hidden = true;
       errorTextEl.textContent = "";
     }
 
-    function showError(action) {
-      lastFailedAction = action;
+    function showError(kind) {
       countEl.removeAttribute("aria-busy");
-      errorTextEl.textContent = action === "get_state"
-        ? "无法读取初始计数，请检查后端连接后重试。"
-        : "计数更新失败，请稍后重试。";
+      if (kind === "click") {
+        errorTextEl.textContent = "计数更新结果未确认，请先同步最新计数，确认后再继续点击。";
+        retryBtn.textContent = "同步状态";
+      } else {
+        errorTextEl.textContent = "无法读取当前计数，请检查后端连接后重试。";
+        retryBtn.textContent = "重试";
+      }
       errorEl.hidden = false;
     }
 
     function render(state) {
+      ready = true;
+      clearTimers();
       clearError();
       countEl.textContent = String(state.count);
       countEl.removeAttribute("aria-busy");
       addBtn.textContent = "+" + state.increment;
       addBtn.setAttribute("aria-label", "计数加 " + state.increment);
-      addBtn.disabled = false;
     }
 
-    // 应答是 msui.bridge.Serializer 的信封：busy=true 表示上一次点击还在
-    // 处理中，本次就地丢弃（不排队），页面状态保持不变；异常时走内联错误条兜底。
-    async function call(name) {
+    function parseStateReply(reply) {
+      if (!reply || typeof reply !== "object" || typeof reply.busy !== "boolean") {
+        throw new Error("invalid bridge reply");
+      }
+      if (reply.busy === true) {
+        return { busy: true, data: null };
+      }
+      const data = reply.data;
+      if (
+        !data ||
+        typeof data !== "object" ||
+        Array.isArray(data) ||
+        !Number.isInteger(data.count) ||
+        !Number.isInteger(data.increment)
+      ) {
+        throw new Error("invalid state payload");
+      }
+      return { busy: false, data };
+    }
+
+    // 应答是 msui.bridge.Serializer 的信封：
+    // - 普通点击（click）遇 busy===true 就地丢弃不排队；
+    // - 首屏或恢复同步（get_state）遇 busy===true 短退避重试，耗尽则展示内联错误与重试入口；
+    // - 任何失败后的「重试 / 同步状态」只调幂等的 get_state，绝不盲目重放写操作 click。
+    async function call(name, options) {
+      const retryOnBusy = Boolean(options && options.retryOnBusy);
+      const attempt = (options && options.attempt) || 0;
+      if (inFlight) return;
+      clearTimers();
+      inFlight = true;
+      if (!ready && name === "get_state") {
+        countEl.setAttribute("aria-busy", "true");
+      }
+      syncControls();
       try {
         const api = window.pywebview && window.pywebview.api;
         if (!api || typeof api[name] !== "function") {
           throw new Error("pywebview api unavailable");
         }
-        const reply = await api[name]();
-        if (!reply || typeof reply !== "object") {
-          throw new Error("invalid bridge reply");
+        const parsed = parseStateReply(await api[name]());
+        if (parsed.busy) {
+          if (retryOnBusy && attempt < INIT_BUSY_DELAYS_MS.length) {
+            const delay = INIT_BUSY_DELAYS_MS[attempt];
+            backoffTimer = setTimeout(() => {
+              backoffTimer = null;
+              call("get_state", { retryOnBusy: true, attempt: attempt + 1 });
+            }, delay);
+            return;
+          }
+          if (retryOnBusy) {
+            showError("get_state");
+          }
+          return;
         }
-        if (reply.busy) return;
-        if (!reply.data || typeof reply.data.count === "undefined" || typeof reply.data.increment === "undefined") {
-          throw new Error("incomplete state payload");
-        }
-        render(reply.data);
+        render(parsed.data);
       } catch (_err) {
         showError(name);
+      } finally {
+        inFlight = false;
+        syncControls();
       }
     }
 
-    addBtn.addEventListener("click", () => call("click"));
-    retryBtn.addEventListener("click", () => {
-      if (lastFailedAction) call(lastFailedAction);
-    });
+    function startSync() {
+      call("get_state", { retryOnBusy: true, attempt: 0 });
+    }
 
-    // pywebviewready：js_api 注入完成的信号；若脚本执行时已注入则直接拉取初始状态
+    addBtn.addEventListener("click", () => call("click"));
+    retryBtn.addEventListener("click", () => startSync());
+
+    // pywebviewready：js_api 注入完成的信号；若脚本执行时已注入则直接拉取，
+    // 否则设置超时兜底，并与迟到的就绪事件 / 手动重试共享 inFlight 互斥。
     if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.get_state === "function") {
-      call("get_state");
+      startSync();
     } else {
-      window.addEventListener("pywebviewready", () => call("get_state"), { once: true });
+      window.addEventListener("pywebviewready", () => {
+        if (!ready && !inFlight && backoffTimer === null) startSync();
+      }, { once: true });
+      initTimer = setTimeout(() => {
+        initTimer = null;
+        if (!ready && !inFlight && backoffTimer === null) showError("get_state");
+      }, READY_TIMEOUT_MS);
     }
   </script>
 </body>
