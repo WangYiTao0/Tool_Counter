@@ -25,8 +25,9 @@
 - **样式零手写**：`pages/index.html` 只写语义化标签，长相全来自 msui 启动时
   落进来的 `tokens.css` / `base.css` / `tokens-light.css`，深浅切换由同样落进来的
   `theme.js` 接管（这几份和 `runlog.js` 都不入仓，见 `pages/.gitignore`）；唯一一份
-  自有样式 `pages/layout.css`（入仓）只放右上角主题按钮的定位，浅色配色全部来自
-  msui 官方 `tokens-light.css`。主题默认浅色；`run()` 没给 `storage_dir`，所以偏好
+  自有样式 `pages/layout.css`（入仓）只放本页少量新类名布局与焦点补齐（右上角主题按钮
+  定位、标题避让、超大计数换行、主按钮热区与小窗焦点环），不重定义 `base.css` 选择器，
+  浅色配色全部来自 msui 官方 `tokens-light.css`。主题默认浅色；`run()` 没给 `storage_dir`，所以偏好
   关窗即清，每次开窗都是浅色；
   `tests/test_style_gate.py` 的三条闸门盯着对比度（深浅两套）、游离色值、
   自有 css 不许重定义 base.css 选择器。

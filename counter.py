@@ -191,11 +191,12 @@ def _append_run_log(target: Path) -> str:
 def make_smoke_script(api: CounterApi, serve_dir: Path):
     """造冒烟脚本（照 msui README §2 的 APP_SMOKE 分支，跑在 pywebview 后台线程）。
 
-    断言七件事：桥通（按钮文字来自 Python 的增量）、点击 +N 显示正确且
+    断言八件事：桥通（按钮文字来自 Python 的增量）、点击 +N 显示正确且
     计数确在 Python 侧、样式吃进去（check_token_style：主按钮背景 ==
     --brand）、版式地基生效（body 24px 内边距、.display 居中 48px、+N 按钮
     在操作行里真的居中）、落地 css 横幅钉的就是 MSUI_PINNED、窗口标题带本仓
-    版本号、主题切换按钮（见 :func:`_check_theme_toggle`）。
+    版本号、主题切换按钮（见 :func:`_check_theme_toggle`）、无障碍状态/窄窗防溢出
+    与桥异常重试恢复。
     失败收集、finally 销毁窗口、watchdog 超时兜底都由 SmokeDriver 代办。
     """
 
@@ -269,6 +270,84 @@ def make_smoke_script(api: CounterApi, serve_dir: Path):
         )
         # 7. 主题切换按钮（三个已发版小程序同一套写法）
         theme = _check_theme_toggle(drive, window)
+
+        # 8. 无障碍状态、窄窗防溢出/防遮挡与桥异常重试闭环
+        a11y = drive.wait_js(
+            window,
+            "(() => {"
+            " const cnt = document.getElementById('count');"
+            " const add = document.getElementById('add');"
+            " const err = document.getElementById('error');"
+            " if (!cnt || !add || !err) return 'missing';"
+            " if (cnt.hasAttribute('aria-busy')) return 'still-busy';"
+            f" if (add.getAttribute('aria-label') !== '计数加 {CLICK_INCREMENT}') return 'bad-label:' + add.getAttribute('aria-label');"
+            " if (getComputedStyle(err).display !== 'none') return 'err-visible';"
+            " const r = add.getBoundingClientRect();"
+            " if (r.width < 95 || r.height < 35) return 'small-btn:' + Math.round(r.width) + 'x' + Math.round(r.height);"
+            " return 'ok'; })()",
+            "ok",
+        )
+        drive.check(a11y == "ok", f"无障碍状态与主按钮尺寸不达标，实测 {a11y!r}")
+
+        # 窄窗（min_size 460×360）与超长计数不横向溢出、标题不与右上角主题按钮重叠
+        window.resize(460, 360)
+        narrow = drive.wait_js(
+            window,
+            "(() => {"
+            " if (document.documentElement.clientWidth > 470) return 'not-resized';"
+            " const h1 = document.querySelector('h1');"
+            " const btn = document.querySelector('[data-theme-toggle]');"
+            " const cnt = document.getElementById('count');"
+            " if (!h1 || !btn || !cnt) return 'missing';"
+            " const saved = cnt.textContent;"
+            " cnt.textContent = '999999999999999999999';"
+            " const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth;"
+            " cnt.textContent = saved;"
+            " if (overflow) return 'overflow';"
+            " const padRight = parseFloat(getComputedStyle(h1).paddingRight);"
+            " return padRight >= 24 ? 'fit' : 'pad:' + padRight; })()",
+            "fit",
+        )
+        drive.check(narrow == "fit", f"窄窗防溢出与标题避让未达标，实测 {narrow!r}")
+        window.resize(560, 520)
+
+        # 桥异常兜底与重试恢复：模拟一次 click 失败 → 展示内联 .notice.error → 点「重试」恢复并累加
+        window.evaluate_js(
+            "(() => {"
+            " window.__origClick = window.pywebview.api.click;"
+            " window.pywebview.api.click = () => Promise.reject(new Error('smoke-simulated'));"
+            " document.getElementById('add').click();"
+            "})()"
+        )
+        err_shown = drive.wait_js(
+            window,
+            "(() => {"
+            " const err = document.getElementById('error');"
+            " const txt = document.getElementById('error-text');"
+            " return err && txt && getComputedStyle(err).display !== 'none' && txt.textContent.trim().length > 0"
+            "   ? 'shown' : 'hidden'; })()",
+            "shown",
+        )
+        drive.check(err_shown == "shown", f"桥异常时应展示内联错误提示条，实测 {err_shown!r}")
+
+        window.evaluate_js(
+            "(() => {"
+            " window.pywebview.api.click = window.__origClick;"
+            " delete window.__origClick;"
+            " document.getElementById('retry').click();"
+            "})()"
+        )
+        recovered = drive.wait_js(
+            window,
+            "(() => {"
+            " const err = document.getElementById('error');"
+            " const cnt = document.getElementById('count');"
+            " return err && cnt && getComputedStyle(err).display === 'none'"
+            f"   && cnt.textContent === '{2 * CLICK_INCREMENT}' ? 'recovered' : cnt.textContent; }})()",
+            "recovered",
+        )
+        drive.check(recovered == "recovered", f"点击重试后应恢复计数并隐藏错误提示，实测 {recovered!r}")
+
         print(
             f"冒烟：title={window.title!r} 显示={shown!r} 横幅={banner!r}"
             f" padding={pad!r} display={readout!r} 主题={theme!r}",

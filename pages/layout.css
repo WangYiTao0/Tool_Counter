@@ -1,6 +1,41 @@
-/* 主题切换按钮（msui 标准按钮 + theme.js）：钉在窗口右上角，不进文档流。
-   图标显隐（深色显示太阳、浅色显示月亮）归 base.css，这里不写。
-   margin: 0 —— base.css 的垂直节奏 `body > * + * { margin-top }` 也会落到这颗
-   按钮上（它是 body 的子元素、前面有兄弟），fixed 元素的 margin 照样生效，
-   不清零的话按钮实际离上沿是 --space-3 + --space-5，不在角上。 */
-.theme-toggle { position: fixed; top: var(--space-3); right: var(--space-3); z-index: 10; margin: 0; }
+/* 本仓自有局部样式（入仓，严禁重定义 base.css 选择器、严禁写死色值，
+   由 tests/test_style_gate.py 盯着）：
+   1. .theme-toggle：主题切换按钮（msui 标准按钮 + theme.js），fixed 钉在窗口右上角，
+      不进文档流。图标显隐归 base.css；margin: 0 清掉 `body > * + *` 的顶距，
+      否则按钮实际离上沿是 --space-3 + --space-5，不在角上。
+   2. .counter-title / .counter-readout / .counter-action / .error-retry：
+      标题避让右上角主题按钮、超大计数换行防溢出、主操作按钮舒适点击热区、
+      行内重试按钮间距，以及在 msui 0.13.0 小窗下的键盘焦点环补齐。 */
+.theme-toggle {
+  position: fixed;
+  top: var(--space-3);
+  right: var(--space-3);
+  z-index: 10;
+  margin: 0;
+}
+
+.counter-title {
+  padding-right: var(--space-5);
+}
+
+.counter-readout {
+  overflow-wrap: anywhere;
+}
+
+.counter-action {
+  min-width: 96px;
+  min-height: 36px;
+  padding: var(--space-2) var(--space-5);
+  font-size: 14px;
+}
+
+.error-retry {
+  margin-left: var(--space-2);
+}
+
+.theme-toggle:focus-visible,
+.counter-action:focus-visible,
+.error-retry:focus-visible {
+  outline: 2px solid var(--info);
+  outline-offset: 2px;
+}
