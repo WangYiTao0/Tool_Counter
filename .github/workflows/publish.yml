@@ -36,10 +36,34 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
+
+      - name: Check tag matches version and miniprog.toml id
+        shell: pwsh
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart("v")
+          $code = @'
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          src = Path("counter.py").read_text(encoding="utf-8")
+          m = re.search(r'^__version__\s*=\s*"([^"]+)"', src, re.M)
+          assert m and m.group(1) == sys.argv[1], (
+              f"tag v{sys.argv[1]} 与 counter.__version__={m.group(1) if m else None} 不一致"
+          )
+          meta = tomllib.loads(Path("miniprog.toml").read_text(encoding="utf-8"))
+          assert meta["id"] == sys.argv[2], (
+              f"miniprog.toml id={meta['id']} 与 TOOL_ID={sys.argv[2]} 不一致"
+          )
+          print(f"版本与 ID 校对通过：v{sys.argv[1]} / id={sys.argv[2]}")
+          '@
+          $code | python -X utf8 - "$tagVer" "$env:TOOL_ID"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install deps
         run: pip install -r requirements.txt
@@ -54,14 +78,23 @@ jobs:
       - name: Build (onedir)
         run: ${{ env.BUILD_CMD }}
 
-      # 姓名 / PDB 路径扫描——命中即 fail，绝不发布
+      # 姓名 / PDB 路径扫描——递归扫描整个产物目录（含 _internal/），命中即 fail，绝不发布
       - name: Scan for names / user paths / PDB leaks
         shell: pwsh
         run: |
-          $hits = Select-String -Path "${{ env.DIST_DIR }}\*" -Pattern 'C:\\Users\\', '\.pdb$' -List -ErrorAction SilentlyContinue
-          # TODO: 追加一份姓名/工号黑名单一起扫
-          if ($hits) { $hits; throw "发现用户路径/PDB 泄露，终止发布" }
-          Write-Host "扫描通过：无姓名/用户路径泄露"
+          if (-not (Test-Path -LiteralPath "${{ env.DIST_DIR }}")) {
+            throw "产物目录不存在：${{ env.DIST_DIR }}"
+          }
+          $files = Get-ChildItem -LiteralPath "${{ env.DIST_DIR }}" -Recurse -File -Force
+          $pdbFiles = @($files | Where-Object { $_.Extension -eq ".pdb" })
+          $hits = @($files | Select-String -Pattern 'C:\\Users\\', '/Users/' -List)
+          # TODO: 追加一份姓名/工号黑名单一起扫（拼进上面的 -Pattern）
+          if ($pdbFiles.Count -gt 0 -or $hits.Count -gt 0) {
+            $pdbFiles | ForEach-Object { $_.FullName }
+            $hits
+            throw "发现用户路径/PDB 泄露，终止发布"
+          }
+          Write-Host "扫描通过：共检查 $($files.Count) 个文件，无用户路径/PDB 泄露"
 
       - name: Zip + sha256
         shell: pwsh
@@ -79,7 +112,7 @@ jobs:
           if (-not (Test-Path "miniprog.toml")) { throw "仓根缺 miniprog.toml（接入契约 §3），catalog 生成器读不到元数据" }
 
       # release 标签必须是 <id>-v<版本>（如 pqpr-v1.4.0）：发布仓里所有小程序共用
-      # 一套 release，生成器靠这个前缀区分来源、靠最后一个 v 之后的部分取版本号。
+      # 一套 release，生成器靠 `-v` 分隔符拆分来源 id 与版本号（不是靠最后一个 v，见接入契约 §3）。
       - name: Publish to dist repo
         env:
           GH_TOKEN: ${{ secrets.DIST_PUBLISH_TOKEN }}   # 能写发布仓的细粒度 token

@@ -90,7 +90,7 @@
         errorTextEl.textContent = "计数更新结果未确认，请先同步最新计数，确认后再继续点击。";
         retryBtn.textContent = "同步状态";
       } else {
-        errorTextEl.textContent = "无法读取当前计数，请检查后端连接后重试。";
+        errorTextEl.textContent = "暂时读不到当前计数，程序可能仍在启动或响应异常。请点“重试”；若多次失败，请关闭窗口后重新打开。";
         retryBtn.textContent = "重试";
       }
       errorEl.hidden = false;

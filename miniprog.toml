@@ -29,5 +29,6 @@ dev_only = true
 # 图形,由 assets/make_icon.py 一次生成(tests/test_icon_gate.py 盯着)。
 icon = "assets/icon.png"
 
-# 契约刻意不在本文件里写 schedule ——目前是死字段(契约 §3 已注明:写了也不会
-# 报错,但生成器不读、不会带进 catalog)。等定时调度设计定型后再补。
+# 契约永不引入 schedule 字段——定时由用户在客户端自己建定时任务,不在 toml 里
+# 声明节奏(写了也不会被读取,见接入契约 §3)。单次定时运行的超时上限可用可选键
+# timeout_minutes(整数,1–360,缺省 30)。
