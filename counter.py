@@ -30,9 +30,13 @@ tokens.css / base.css / tokens-light.css / theme.js / runlog.js 由 ``copy_asset
 
 from __future__ import annotations
 
+import argparse
+import json
 import os
+import sqlite3
 import sys
 import traceback
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -80,8 +84,8 @@ class CounterApi:
     不会攒成一队 +N。
     """
 
-    def __init__(self) -> None:
-        self._count = 0
+    def __init__(self, count: int = 0) -> None:
+        self._count = count
         self._serial = Serializer()
 
     def _state(self) -> dict:
@@ -94,8 +98,11 @@ class CounterApi:
     def click(self) -> dict:
         """点一次按钮：Python 侧计数 += CLICK_INCREMENT，返回新状态。"""
 
+        return self._click_many(1)
+
+    def _click_many(self, times: int) -> dict:
         def _do() -> dict:
-            self._count += CLICK_INCREMENT
+            self._count += CLICK_INCREMENT * times
             return self._state()
 
         return self._serial.run(_do)
@@ -239,5 +246,178 @@ def main() -> None:
         driver.exit()  # 有失败：逐条打印后退出码 1；全绿：打印「冒烟通过」
 
 
+class _UsageError(ValueError):
+    pass
+
+
+class _CliParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise _UsageError(f"参数有误（{message}），请查看 --help")
+
+
+def _cli_parser():
+    descriptions = {
+        "status": "查看版本、计数、数据目录与无头日志条数",
+        "click": "按点击次数增加计数",
+        "reset": "将计数归零",
+        "headless-run": "向数据目录追加一条无头运行记录",
+    }
+    prog = Path(sys.executable).name if getattr(sys, "frozen", False) else "python counter.py"
+    common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
+    common.add_argument("-h", "--help", action="store_true", help="显示用法和示例")
+    common.add_argument("--json", action="store_true", help="输出单条 UTF-8 JSON")
+    common.add_argument("--data-dir", metavar="PATH", help=f"数据目录，默认读取 {TOOL_DATA_DIR_ENV}")
+    options = {
+        "parents": [common], "add_help": False, "allow_abbrev": False,
+        "formatter_class": argparse.RawDescriptionHelpFormatter,
+    }
+    parser = _CliParser(prog=prog, description="通过命令行操作计数器。",
+                        epilog=f"示例\n  {prog} status --json\n  {prog} click --times 2", **options)
+    parser.set_defaults(help_parser=parser)
+    commands = parser.add_subparsers(dest="command", title="子命令")
+    for name, description in descriptions.items():
+        example = f"{prog} {name} --data-dir ./data"
+        if name == "click":
+            example += " --times 2"
+        sub = commands.add_parser(name, description=description, help=description,
+                                  epilog=f"示例\n  {example}\n  {example} --json", **options)
+        sub.set_defaults(help_parser=sub)
+        if name == "click":
+            sub.add_argument("--times", metavar="N", default="1", help="点击次数，须为正整数，默认 1")
+    return parser
+
+
+def _read_count(db: sqlite3.Connection) -> int:
+    row = db.execute("SELECT count FROM counter WHERE id = 1").fetchone()
+    return int(row[0]) if row else 0
+
+
+def _current_count(target: Path | None) -> int:
+    if target is None:
+        return 0
+    path = target / "counter.sqlite3"
+    if not path.exists():
+        return 0
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        # 首次写入尚未提交时，已有数据库文件，但读者仍应看到初始计数。
+        exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='counter'").fetchone()
+        return _read_count(db) if exists else 0
+
+
+def _update_count(target: Path | None, times: int) -> dict:
+    # reset 使用新计数器的初始状态；click 与 GUI 共用增量运算。
+    if target is None:
+        return CounterApi()._click_many(times)["data"]
+    target.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(target / "counter.sqlite3")) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY, count TEXT NOT NULL)")
+        api = CounterApi(_read_count(db) if times else 0)
+        state = api._click_many(times)["data"]
+        db.execute("INSERT OR REPLACE INTO counter VALUES (1, ?)", (str(state["count"]),))
+        return state
+
+
+def _cli_data(args, target: Path | None) -> dict:
+    if args.command == "status":
+        lines = 0
+        if target is not None:
+            try:
+                with (target / HEADLESS_RUN_LOG_NAME).open(encoding="utf-8") as log:
+                    lines = sum(1 for _ in log)
+            except FileNotFoundError:
+                pass
+        return {"version": __version__, "tool_id": TOOL_ID, "click_increment": CLICK_INCREMENT,
+                "count": _current_count(target), "data_dir": str(target) if target else None,
+                "headless_log_lines": lines}
+    if args.command == "headless-run":
+        if target is None:
+            raise _MissingDataDir(f"缺少数据目录，请指定 --data-dir 或设置 {TOOL_DATA_DIR_ENV}")
+        return {"line": _append_run_log(target), "log_path": str(target / HEADLESS_RUN_LOG_NAME)}
+    if args.command == "reset":
+        return _update_count(target, 0)
+    try:
+        times = int(args.times)
+    except ValueError:
+        times = 0
+    if times <= 0:
+        raise _UsageError("--times 必须为正整数")
+    return {**_update_count(target, times), "times": times}
+
+
+class _MissingDataDir(ValueError):
+    pass
+
+
+def _restore_windowed_streams() -> None:
+    """Windows 无控制台 exe 可能缺少 Python 标准流；优先保留调用方的重定向。"""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return
+    import _winapi
+    import ctypes
+    import msvcrt
+
+    process = _winapi.GetCurrentProcess()
+    for name, std_id in (("stdout", -11), ("stderr", -12)):
+        if getattr(sys, name) is not None:
+            continue
+        try:
+            handle = _winapi.GetStdHandle(std_id)
+            if not handle:
+                raise OSError("没有继承输出句柄")
+            duplicate = _winapi.DuplicateHandle(process, handle, process, 0, False,
+                                                 _winapi.DUPLICATE_SAME_ACCESS)
+            fd = msvcrt.open_osfhandle(duplicate, os.O_WRONLY | os.O_BINARY)
+            stream = os.fdopen(fd, "w", encoding="utf-8")
+        except OSError:
+            # 仅连接已有的父控制台，绝不创建窗口。
+            ctypes.windll.kernel32.AttachConsole(-1)
+            try:
+                stream = open("CONOUT$", "w", encoding="utf-8")  # noqa: SIM115 - 标准流随进程关闭
+            except OSError:
+                stream = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+        setattr(sys, name, stream)
+
+
+def run_cli(argv: list[str]) -> int:
+    json_mode = "--json" in argv
+    try:
+        _restore_windowed_streams()
+        _force_utf8_stdio()
+        args = _cli_parser().parse_args(argv)
+        if getattr(args, "help", False):
+            help_text = args.help_parser.format_help()
+            data = {"help": help_text}
+        else:
+            if not args.command:
+                raise _UsageError("请指定子命令，使用 --help 查看用法")
+            raw_dir = getattr(args, "data_dir", None)
+            if raw_dir is not None and not raw_dir.strip():
+                raise _UsageError("--data-dir 需要非空路径")
+            data = _cli_data(args, Path(raw_dir) if raw_dir is not None else data_dir())
+        if json_mode:
+            print(json.dumps({"ok": True, "command": args.command or "help", "data": data},
+                             ensure_ascii=False))
+        elif "help" in data:
+            print(data["help"], end="")
+        else:
+            for key, value in data.items():
+                print(f"{key}: {value}")
+        return 0
+    except _UsageError as exc:
+        code, reason = 2, str(exc)
+    except _MissingDataDir as exc:
+        code, reason = EXIT_NOT_CONFIGURED, str(exc)
+    except Exception as exc:  # noqa: BLE001 - 冻结窗口程序的 CLI 边界必须将异常转为退出码
+        code, reason = 1, f"执行失败：{exc}"
+    if json_mode:
+        print(json.dumps({"ok": False, "error": reason}, ensure_ascii=False))
+    else:
+        print(reason, file=sys.stderr)
+    return code
+
+
 if __name__ == "__main__":
+    if sys.argv[1:]:
+        raise SystemExit(run_cli(sys.argv[1:]))
     main()
