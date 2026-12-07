@@ -12,8 +12,11 @@ datas 的正规位置。小程序不需要 Velopack——自更新是 MSLaunchpa
 的事,小程序只管把 onedir 产物发布到发布仓,由客户端下载启动。
 """
 
+from pathlib import Path
 import subprocess
 import sys
+
+REPO_ROOT = Path(__file__).resolve().parent
 
 
 def main() -> int:
@@ -21,14 +24,14 @@ def main() -> int:
         sys.executable,
         "-m",
         "PyInstaller",
-        "Tool_Counter.spec",
+        str(REPO_ROOT / "Tool_Counter.spec"),
         "--noconfirm",
         "--distpath",
-        "dist",
+        str(REPO_ROOT / "dist"),
         "--workpath",
-        "build",
+        str(REPO_ROOT / "build"),
     ]
-    result = subprocess.run(args)
+    result = subprocess.run(args, cwd=REPO_ROOT)
     return result.returncode
 
 

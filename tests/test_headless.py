@@ -291,3 +291,52 @@ def test_the_tool_id_matches_miniprog_toml():
 
     meta = tomllib.loads((Path(__file__).resolve().parent.parent / "miniprog.toml").read_text(encoding="utf-8"))
     assert counter.TOOL_ID == meta["id"]
+
+
+def test_headless_signal_tolerates_surrounding_whitespace(monkeypatch, tmp_path):
+    """信号值前后带空白仍识别为无头模式（与契约 §2.4 的 ``.strip() == '1'`` 一致）。"""
+    opened = _no_window(monkeypatch)
+    monkeypatch.setenv(counter.HEADLESS_SIGNAL_ENV, " 1 ")
+    monkeypatch.setenv(counter.TOOL_DATA_DIR_ENV, str(tmp_path))
+
+    counter.main()
+
+    assert opened == []
+    assert (tmp_path / HEADLESS_RUN_LOG_NAME).exists()
+
+
+def test_headless_permission_error_exits_one_without_propagating(monkeypatch, tmp_path, capsys):
+    """写日志遇 PermissionError 时打印 stderr 并退 1，绝不冒泡触发窗口错误框。"""
+    _no_window(monkeypatch)
+    monkeypatch.setenv(counter.HEADLESS_SIGNAL_ENV, "1")
+    monkeypatch.setenv(counter.TOOL_DATA_DIR_ENV, str(tmp_path))
+
+    def _deny(_target: Path) -> str:
+        raise PermissionError("模拟数据目录无写权限")
+
+    monkeypatch.setattr(counter, "_append_run_log", _deny)
+
+    with pytest.raises(SystemExit) as excinfo:
+        counter.main()
+
+    assert excinfo.value.code == 1
+    err = capsys.readouterr().err
+    assert "PermissionError" in err
+    assert "模拟数据目录无写权限" in err
+
+
+def test_headless_os_error_on_file_as_data_dir_exits_one(monkeypatch, tmp_path, capsys):
+    """数据目录路径被普通文件占用（真实 OSError）时打印 stderr 并退 1，不冒泡裸异常。"""
+    _no_window(monkeypatch)
+    blocker = tmp_path / "occupied-by-file"
+    blocker.write_text("not a dir", encoding="utf-8")
+    monkeypatch.setenv(counter.HEADLESS_SIGNAL_ENV, "1")
+    monkeypatch.setenv(counter.TOOL_DATA_DIR_ENV, str(blocker))
+
+    with pytest.raises(SystemExit) as excinfo:
+        counter.main()
+
+    assert excinfo.value.code == 1
+    err = capsys.readouterr().err
+    assert "Traceback" in err
+    assert "FileExistsError" in err or "NotADirectoryError" in err or "OSError" in err

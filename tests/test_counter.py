@@ -53,9 +53,41 @@ def test_startup_reports_the_id_from_miniprog_toml(monkeypatch):
     """
     meta = tomllib.loads((REPO_ROOT / "miniprog.toml").read_text(encoding="utf-8"))
     seen: dict = {}
+    monkeypatch.delenv(counter.HEADLESS_SIGNAL_ENV, raising=False)
+    monkeypatch.delenv("APP_SMOKE", raising=False)
     monkeypatch.setattr(counter, "copy_assets", lambda page_dir: page_dir)
     monkeypatch.setattr(counter, "run", lambda url, **kwargs: seen.update(kwargs))
 
     counter.main()
 
     assert seen["single_instance"] == meta["id"]
+
+
+def test_make_smoke_script_returns_callable(tmp_path):
+    """冒烟脚本入口可正常按需加载并返回可调用对象。"""
+    script = counter.make_smoke_script(CounterApi(), tmp_path)
+    assert callable(script)
+
+
+def test_build_uses_repo_root_paths_independent_of_cwd(monkeypatch, tmp_path):
+    """build.py 基于脚本自身目录定位 spec/dist/build，不依赖调用时的当前目录。"""
+    import build
+
+    captured: dict = {}
+
+    class _Done:
+        returncode = 0
+
+    def _fake_run(args, **kwargs):
+        captured["args"] = args
+        captured["cwd"] = kwargs.get("cwd")
+        return _Done()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(build.subprocess, "run", _fake_run)
+
+    assert build.main() == 0
+    assert captured["cwd"] == REPO_ROOT
+    assert str(REPO_ROOT / "Tool_Counter.spec") in captured["args"]
+    assert str(REPO_ROOT / "dist") in captured["args"]
+    assert str(REPO_ROOT / "build") in captured["args"]

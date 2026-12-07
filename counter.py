@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import os
 import sys
+import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -39,7 +40,6 @@ from msui import single_instance
 from msui.bridge import Serializer
 from msui.resources import copy_assets
 from msui.shell import run
-from msui.testing import SmokeDriver
 
 __version__ = "1.7.1"
 
@@ -125,14 +125,17 @@ def run_headless() -> None:
     收到无头信号意味着此刻没有人在看屏幕：客户端在定时路径上背着用户拉起我们，
     等一个退出码，并把 stdout / stderr 收进运行记录。这条路上要守三件事：
 
-    1. **不弹窗**。这里根本不调 ``msui.shell.run`` —— 它会开窗，还会走单实例
-       守卫。守卫在用户手动开着本工具时抢不到锁，会把那扇窗**带到前台**然后
+    1. **不弹窗（含错误框）**。这里根本不调 ``msui.shell.run`` —— 它会开窗，还会走
+       单实例守卫。守卫在用户手动开着本工具时抢不到锁，会把那扇窗**带到前台**然后
        返回，等于在没人看的时候弹窗；而且它返回后退出码仍是 0，客户端据此记
-       「成功」，可这一趟什么都没做。见 MSLaunchpad#214。
+       「成功」，可这一趟什么都没做。见 MSLaunchpad#214。同时整个无头流程包在顶层
+       ``try / except Exception`` 里：windowed（``console=False``）产物若放任未捕获
+       异常冒泡，会弹出模态 Win32 错误框永久挂死，必须把异常打印到 stderr 并退 1。
     2. **UTF-8 stdio**。Windows 上标准输出默认跟着系统 ANSI 代码页走（简体中文
        机器上是 GBK），中文写进 ``stdout.log`` 会变成乱码，或者直接抛
        UnicodeEncodeError 把这一趟弄成「失败」。
-    3. **退出码报告结果**。正常返回 = 0 = 成功；未配置退 3；其余非 0 算失败。
+    3. **退出码报告结果**。正常返回 = 0 = 成功；未配置退 3；已有实例在跑退 4；
+       其余意外异常打到 stderr 后退 1。
 
     Counter 是纯交互式计数器（``miniprog.toml`` 里 ``category = "gui"``），没有
     「到点该产出的东西」。契约说得清楚：能不能定时跑看的是就绪文件与无头义务，
@@ -140,26 +143,32 @@ def run_headless() -> None:
     运行记录。真实业务工具应该把 ``_append_run_log`` 换成自己该干的活（生成
     快照、归档记录），另外三件事原样保留。
     """
-    _force_utf8_stdio()
+    try:
+        _force_utf8_stdio()
 
-    # 自己判一次单实例（契约 §2.4 第 4 条）。这条路**不调 msui.shell.run**，
-    # 所以也绕过了它的守卫 —— 用户手动开着 Counter 时定时到点，不判的话两个
-    # 进程会同时写同一份 data。抢不到就退 4，客户端记「跳过：上一次仍在运行」，
-    # 不发通知（什么都没坏，只是这次没跑）。退 0 是最坏的：客户端会记「成功」
-    # 并清零错过计数，而这一趟什么都没做。
-    if not single_instance.acquire(TOOL_ID):
-        print("已经有一个 Counter 在跑，这一趟不跑", file=sys.stderr)
-        raise SystemExit(EXIT_ALREADY_RUNNING)
+        # 自己判一次单实例（契约 §2.4 第 4 条）。这条路**不调 msui.shell.run**，
+        # 所以也绕过了它的守卫 —— 用户手动开着 Counter 时定时到点，不判的话两个
+        # 进程会同时写同一份 data。抢不到就退 4，客户端记「跳过：上一次仍在运行」，
+        # 不发通知（什么都没坏，只是这次没跑）。退 0 是最坏的：客户端会记「成功」
+        # 并清零错过计数，而这一趟什么都没做。
+        if not single_instance.acquire(TOOL_ID):
+            print("已经有一个 Counter 在跑，这一趟不跑", file=sys.stderr)
+            raise SystemExit(EXIT_ALREADY_RUNNING)
 
-    target = data_dir()
-    if target is None:
-        # 契约的退出码 3：**未配置**。不是失败——客户端记成「未配置」而不是
-        # 「失败」，用户看到的提示是「请先打开小程序设置参数」。
-        print(f"没有拿到数据目录（{TOOL_DATA_DIR_ENV}），这一趟不算数", file=sys.stderr)
-        raise SystemExit(EXIT_NOT_CONFIGURED)
+        target = data_dir()
+        if target is None:
+            # 契约的退出码 3：**未配置**。不是失败——客户端记成「未配置」而不是
+            # 「失败」，用户看到的提示是「请先打开小程序设置参数」。
+            print(f"没有拿到数据目录（{TOOL_DATA_DIR_ENV}），这一趟不算数", file=sys.stderr)
+            raise SystemExit(EXIT_NOT_CONFIGURED)
 
-    line = _append_run_log(target)
-    print(f"Counter v{__version__} 无头跑完一次：{line}")
+        line = _append_run_log(target)
+        print(f"Counter v{__version__} 无头跑完一次：{line}")
+    except SystemExit:
+        raise
+    except Exception:
+        traceback.print_exc()
+        raise SystemExit(1)
 
 
 def _force_utf8_stdio() -> None:
@@ -189,202 +198,33 @@ def _append_run_log(target: Path) -> str:
 
 
 def make_smoke_script(api: CounterApi, serve_dir: Path):
-    """造冒烟脚本（照 msui README §2 的 APP_SMOKE 分支，跑在 pywebview 后台线程）。
+    """按需延迟导入 :mod:`smoke` 并构造无人值守冒烟脚本（仅 ``APP_SMOKE=1`` 使用）。"""
+    from smoke import make_smoke_script as _make_smoke_script
 
-    断言七件事：桥通（按钮文字来自 Python 的增量）、点击 +N 显示正确且
-    计数确在 Python 侧、样式吃进去（check_token_style：主按钮背景 ==
-    --brand）、版式地基生效（body 24px 内边距、.display 居中 48px、+N 按钮
-    在操作行里真的居中）、落地 css 横幅钉的就是 MSUI_PINNED、窗口标题带本仓
-    版本号、主题切换按钮（见 :func:`_check_theme_toggle`）。
-    失败收集、finally 销毁窗口、watchdog 超时兜底都由 SmokeDriver 代办。
-    """
-
-    def smoke_script(drive: SmokeDriver, window) -> None:
-        # 1. 桥通：初始渲染后按钮文字 = "+<CLICK_INCREMENT>"（值从 Python 下发）
-        got = drive.wait_js(
-            window,
-            "document.getElementById('add').textContent",
-            f"+{CLICK_INCREMENT}",
-        )
-        drive.check(got == f"+{CLICK_INCREMENT}", f"按钮文字未从 Python 增量推导：{got!r}")
-
-        # 2. 点一次（真实 DOM 事件 → js_api 桥 → Python 计数 → 页面重绘）
-        window.evaluate_js("document.getElementById('add').click()")
-        shown = drive.wait_js(
-            window,
-            "document.getElementById('count').textContent",
-            str(CLICK_INCREMENT),
-        )
-        drive.check(
-            shown == str(CLICK_INCREMENT),
-            f"点击一次后页面显示 {shown!r}，期望 {str(CLICK_INCREMENT)!r}",
-        )
-        python_count = api.get_state()["data"]["count"]
-        drive.check(
-            python_count == CLICK_INCREMENT,
-            f"Python 侧计数为 {python_count}，期望 {CLICK_INCREMENT}",
-        )
-
-        # 3. 样式吃进去了：主按钮实测背景色 == --brand token 解出的 rgb
-        drive.check_token_style(window, "button.primary", "backgroundColor", "brand")
-
-        # 4. 版式地基生效：内容不贴窗框（body 非零内边距）、大读数居中吃 48px 档
-        pad = drive.wait_js(window, "getComputedStyle(document.body).paddingLeft", "24px")
-        drive.check(pad == "24px", f"body 左内边距该是 24px（--space-5），实测 {pad!r}")
-        readout = drive.wait_js(
-            window,
-            "(() => { const d = getComputedStyle(document.querySelector('.display'));"
-            " return d.textAlign + ' ' + d.fontSize; })()",
-            "center 48px",
-        )
-        drive.check(readout == "center 48px", f".display 该居中吃 48px 档，实测 {readout!r}")
-        # 按钮真的居中了。断言的是**用户能看见的那条不变量**——按钮的水平中心
-        # 与它所在操作行的水平中心重合——而不是 justify-content 的字面值：后者
-        # 只证明「CSS 里写了这句」，前者才证明「渲染出来真是居中的」。左对齐时
-        # 两个中心差着大半个行宽，这条当场红。1px 容差留给亚像素取整。
-        centered = drive.wait_js(
-            window,
-            "(() => { const row = document.querySelector('.actions');"
-            " const btn = document.getElementById('add');"
-            " if (!row || !btn) return 'missing';"
-            " const r = row.getBoundingClientRect(), b = btn.getBoundingClientRect();"
-            " const off = (b.left + b.width / 2) - (r.left + r.width / 2);"
-            " return Math.abs(off) <= 1 ? 'centered' : 'off:' + off.toFixed(1); })()",
-            "centered",
-        )
-        drive.check(centered == "centered", f"+N 按钮该在操作行里居中，实测 {centered!r}")
-
-        # 5. 落地样式的版本横幅钉住本仓吃的 msui 版本（横幅只证明 css 落地，
-        #    「页面吃进去了」由上面 check_token_style 证明，两条各管一半）
-        banner = (serve_dir / "tokens.css").read_text(encoding="utf-8").splitlines()[0]
-        drive.check(
-            banner == f"/* msui {MSUI_PINNED} */",
-            f"tokens.css 横幅该是 '/* msui {MSUI_PINNED} */'，实测 {banner!r}",
-        )
-
-        # 6. 窗口标题跟随 __version__
-        drive.check(
-            f"v{__version__}" in window.title,
-            f"窗口标题该含 v{__version__}，实测 {window.title!r}",
-        )
-        # 7. 主题切换按钮（三个已发版小程序同一套写法）
-        theme = _check_theme_toggle(drive, window)
-        print(
-            f"冒烟：title={window.title!r} 显示={shown!r} 横幅={banner!r}"
-            f" padding={pad!r} display={readout!r} 主题={theme!r}",
-            flush=True,
-        )
-
-    return smoke_script
-
-
-# 主题按钮的选择器（msui 标准按钮靠 data-theme-toggle 认，不靠 id）。
-_THEME_BTN = "document.querySelector('[data-theme-toggle]')"
-
-# 主题切换按钮的页面探针。一次取齐「用户看得见的状态」：当前主题、按钮写的
-# 动作（aria-label 与 title）、露出的是太阳还是月亮、localStorage 里记的值。
-# 按钮由 msui 的 theme.js 接管（msui 0.11.0 起）：偏好存 localStorage 的 theme 键，
-# 'light' = 浅色、'' = 用户选了深色、没存过按浅色。本仓 run() 没给 storage_dir，
-# 关窗即清，所以每次开窗都是没存过 → 浅色。
-_THEME_STATE_JS = (
-    "(() => { const btn = " + _THEME_BTN + ";"
-    " if (!btn) return 'missing';"
-    " const shown = (sel) => { const el = btn.querySelector(sel);"
-    "   return !!el && getComputedStyle(el).display !== 'none'; };"
-    " let stored; try { const v = localStorage.getItem('theme'); stored = v === null ? 'none' : (v || 'empty'); }"
-    " catch (e) { stored = 'no-storage'; }"
-    " return [document.documentElement.dataset.theme || 'dark',"
-    "   btn.getAttribute('aria-label'), btn.title,"
-    "   shown('.sun') && !shown('.moon') ? 'sun' : (shown('.moon') && !shown('.sun') ? 'moon' : 'both-or-none'),"
-    "   stored].join('|'); })()"
-)
-_THEME_OPEN = "light|切换到深色|切换到深色|moon|none"  # 开窗：没存过 → 浅色
-_THEME_DARK = "dark|切换到浅色|切换到浅色|sun|empty"  # 点一下：深色，存 ''
-_THEME_LIGHT = "light|切换到深色|切换到深色|moon|light"  # 再点：浅色，存 'light'
-
-# 钉在右上角：position fixed，离窗口上沿、右沿各一个 --space-3。
-_THEME_PLACEMENT_JS = (
-    "(() => { const btn = " + _THEME_BTN + ";"
-    " if (!btn || !btn.matches('button.icon')) return 'missing';"
-    " const gap = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--space-3'));"
-    " const r = btn.getBoundingClientRect();"
-    " const top = r.top, right = document.documentElement.clientWidth - r.right;"
-    " const ok = Math.abs(top - gap) <= 0.5 && Math.abs(right - gap) <= 0.5;"
-    " return getComputedStyle(btn).position + '|' + (ok ? 'corner' :"
-    "   'top=' + top.toFixed(1) + ',right=' + right.toFixed(1) + ',want=' + gap); })()"
-)
-
-# 不进文档流：把按钮从 DOM 里摘掉前后各量一次 body 下其余每个顶层块的位置与
-# 尺寸，两次一模一样才算——比的是「不加按钮时的版式」本身，而不是
-# position 的字面值（fixed 写了但被 margin / 兄弟选择器带歪的，这里照样红）。
-_THEME_OUT_OF_FLOW_JS = (
-    "(() => { const btn = " + _THEME_BTN + ";"
-    " if (!btn) return 'missing';"
-    " const snap = () => JSON.stringify([...document.body.children]"
-    "   .filter((el) => el !== btn && el.tagName !== 'SCRIPT')"
-    "   .map((el) => { const r = el.getBoundingClientRect();"
-    "     return [el.tagName, r.left, r.top, r.width, r.height]; }));"
-    " const withBtn = snap(); const parent = btn.parentNode, next = btn.nextSibling;"
-    " btn.remove(); const without = snap(); parent.insertBefore(btn, next);"
-    " return withBtn === without ? 'same' : 'moved: ' + withBtn + ' vs ' + without; })()"
-)
-
-_BODY_COLORS_JS = (
-    "(() => { const b = getComputedStyle(document.body);"
-    " return b.color + ' on ' + b.backgroundColor; })()"
-)
-
-
-def _check_theme_toggle(drive: SmokeDriver, window) -> str:
-    """主题切换按钮：在、钉在右上角、不占文档流；开窗浅色，点一下变深色，再点回浅色。
-
-    深色那一步除了看 ``data-theme`` 翻过去，还用 ``check_token_style`` 核对
-    body 的字色、底色真的是当前那套 ``--text`` / ``--win``，且与浅色时不同——只翻
-    属性而 tokens-light.css 的 ``<link>`` 丢了的话，两套颜色一样，这条红。
-    回浅色后颜色必须与开窗时一字不差。
-    """
-    state = drive.wait_js(window, _THEME_STATE_JS, _THEME_OPEN)
-    drive.check(state == _THEME_OPEN, f"开窗时该是浅色、按钮写「切换到深色」露月亮、没存偏好，实测 {state!r}")
-
-    placed = drive.wait_js(window, _THEME_PLACEMENT_JS, "fixed|corner")
-    drive.check(placed == "fixed|corner", f"主题按钮该 fixed 钉在右上角（各留 --space-3），实测 {placed!r}")
-
-    flow = drive.wait_js(window, _THEME_OUT_OF_FLOW_JS, "same")
-    drive.check(flow == "same", f"主题按钮占了文档流，其余元素位置变了：{flow}")
-
-    light_colors = window.evaluate_js(_BODY_COLORS_JS)
-
-    window.evaluate_js(_THEME_BTN + ".click()")
-    state = drive.wait_js(window, _THEME_STATE_JS, _THEME_DARK)
-    drive.check(state == _THEME_DARK, f"点一下该切到深色、按钮改写「切换到浅色」露太阳、存 ''，实测 {state!r}")
-    drive.check_token_style(window, "body", "color", "text")
-    drive.check_token_style(window, "body", "backgroundColor", "win")
-    dark_colors = window.evaluate_js(_BODY_COLORS_JS)
-    drive.check(dark_colors != light_colors, f"切到深色后 body 配色没变（tokens-light.css 没吃进去？）：{dark_colors!r}")
-
-    window.evaluate_js(_THEME_BTN + ".click()")
-    state = drive.wait_js(window, _THEME_STATE_JS, _THEME_LIGHT)
-    drive.check(state == _THEME_LIGHT, f"再点一下该回浅色、存 'light'，实测 {state!r}")
-    back = window.evaluate_js(_BODY_COLORS_JS)
-    drive.check(back == light_colors, f"回浅色后配色该与开窗时一致：开窗 {light_colors!r}，回来 {back!r}")
-    return f"{light_colors} → {dark_colors}"
+    return _make_smoke_script(
+        api,
+        serve_dir,
+        click_increment=CLICK_INCREMENT,
+        msui_pinned=MSUI_PINNED,
+        version=__version__,
+    )
 
 
 def main() -> None:
     # 无头信号判在最前面（契约 §2.4）：晚一步就会先 copy_assets、先建窗口对象，
     # 而这一趟根本不该有窗口。冒烟（APP_SMOKE）走的是**另一条**路——它跑的是
     # 测试脚本不是业务，两者不能合并成一个条件。
-    if os.environ.get(HEADLESS_SIGNAL_ENV) == "1":
+    if os.environ.get(HEADLESS_SIGNAL_ENV, "").strip() == "1":
         run_headless()
         return
 
     serve_dir = copy_assets(page_dir())  # 每次启动覆盖落样式，页面永远跟着装的这版 msui 走
     api = CounterApi()
-    driver = (
-        SmokeDriver(make_smoke_script(api, serve_dir))
-        if os.environ.get("APP_SMOKE") == "1"
-        else None
-    )
+    driver = None
+    if os.environ.get("APP_SMOKE") == "1":
+        from msui.testing import SmokeDriver
+
+        driver = SmokeDriver(make_smoke_script(api, serve_dir))
     run(
         serve_dir / "index.html",
         js_api=api,
