@@ -7,12 +7,13 @@
 # name 必须是 Tool_Counter：产物目录 dist/Tool_Counter/ 与 miniprog.toml
 # 的 entry = "Tool_Counter.exe" 都钉在这个名字上（接入契约 §2）。
 import os
+from PyInstaller.utils.hooks import copy_metadata
 
 a = Analysis(
     [os.path.join(SPECPATH, "counter.py")],
     pathex=[],
     binaries=[],
-    datas=[(os.path.join(SPECPATH, "pages"), "pages")],
+    datas=[(os.path.join(SPECPATH, "pages"), "pages"), (os.path.join(SPECPATH, "pyproject.toml"), ".")] + copy_metadata("mskit"),
     hiddenimports=[],
     hookspath=[],
     runtime_hooks=[],
@@ -27,7 +28,7 @@ a = Analysis(
 def _is_landed_asset(dest: str) -> bool:
     parts = dest.replace("\\", "/").split("/")
     return parts[0] == "pages" and parts[-1] in (
-        "tokens.css", "base.css", "tokens-light.css", "theme.js", "runlog.js",
+        "tokens.css", "base.css", "tokens-light.css", "theme.js", "runlog.js", "zoom.js", "ui.js",
     )
 
 a.datas = [entry for entry in a.datas if not _is_landed_asset(entry[0])]

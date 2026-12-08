@@ -44,7 +44,7 @@ def cli(tmp_path, monkeypatch):
     return invoke
 
 
-@pytest.mark.parametrize("command", [[], ["status"], ["click"], ["reset"], ["headless-run"]])
+@pytest.mark.parametrize("command", [[], ["status"], ["click"], ["reset"], ["headless-run"], ["diag"]])
 def test_help(cli, command):
     help_text = cli(*command, "--help")
     assert "--data-dir" in help_text and "--json" in help_text
@@ -59,7 +59,8 @@ def test_persistent_round_trip(cli, tmp_path, monkeypatch):
         "version": __version__, "tool_id": TOOL_ID, "click_increment": CLICK_INCREMENT,
         "data_dir": str(target), "count": 0, "headless_log_lines": 0,
     }
-    assert not target.exists()
+    assert (target / "logs").is_dir()
+    assert not (target / "counter.sqlite3").exists()
     assert cli("--json", "click", "--times", "3", "--data-dir", target) == {
         "count": 3 * CLICK_INCREMENT, "increment": CLICK_INCREMENT, "times": 3,
     }
@@ -79,7 +80,8 @@ def test_text_and_ephemeral_count(cli, tmp_path):
     assert f"count: {CLICK_INCREMENT}" in cli("click")
     assert "count: 0" in cli("status")
     assert "count: 0" in cli("reset")
-    assert list(tmp_path.iterdir()) == []
+    assert not (tmp_path / "counter.sqlite3").exists()
+    assert (tmp_path / "home" / ".tool-counter" / "logs").is_dir()
     assert "增量" in cli("headless-run", "--data-dir", tmp_path)
 
 

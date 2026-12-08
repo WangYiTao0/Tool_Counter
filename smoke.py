@@ -415,6 +415,28 @@ def _restore_bridge_stubs(window: Any) -> None:
     )
 
 
+def _check_runtime_basics(drive: SmokeDriver, window: Any, api: Any, version: str) -> None:
+    shown = drive.wait_js(window, "document.querySelector('.app-version').textContent", f"v{version}")
+    drive.check(shown == f"v{version}", f"页面版本不一致：{shown!r}")
+    window.evaluate_js("document.getElementById('reset').click()")
+    zero = drive.wait_js(window, "document.getElementById('count').textContent", "0")
+    drive.check(zero == "0" and api.get_state()["data"]["count"] == 0, "清零未同步到页面与后端")
+    logged = drive.wait_js(
+        window,
+        "document.querySelector('[data-runlog-list]').textContent.includes('计数已清零')",
+        True,
+    )
+    drive.check(logged is True, "界面日志区未显示清零记录")
+    window.evaluate_js("document.querySelector('[data-msui-export-log]').click()")
+    exported = drive.wait_js(
+        window,
+        "(() => { const el = document.querySelector('[data-msui-export-status]');"
+        " return !!el && el.textContent.includes('已导出诊断日志：'); })()",
+        True,
+    )
+    drive.check(exported is True, "界面导出按钮未显示成功结果")
+
+
 def make_smoke_script(
     api: Any,
     serve_dir: Path,
@@ -449,6 +471,7 @@ def make_smoke_script(
             _check_strict_payload_and_backoff(drive, window, click_increment)
         finally:
             _restore_bridge_stubs(window)
+        _check_runtime_basics(drive, window, api, version)
 
         print(
             f"冒烟：title={window.title!r} 显示={shown!r} 横幅={banner!r}"

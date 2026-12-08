@@ -2,11 +2,11 @@
 
 ## 本仓是什么
 
-本仓是**两份契约的官方活样例**：一个计数器小程序（数字 + 一个「+N」按钮），
+本仓是**三份契约的官方活样例**：一个计数器小程序（数字、增加与清零按钮），
 除了演示「怎么接入 MSLaunchpad」与「怎么用 msui 做界面」之外没有别的用途。
 想接入的同事把本仓当成能直接照抄的标准答案，而不是从契约文字里自己拼装第一版。
 
-两份契约各指一处，本 README 不复述细则：
+三份契约各指一处，本 README 不复述细则：
 
 1. **MSLaunchpad 接入契约**（怎么打包、发布、被客户端分发）——见 MSLaunchpad 仓的
    [`docs/接入契约.md`](https://github.com/WangYiTao0/MSLaunchpad/blob/master/docs/接入契约.md)。
@@ -16,6 +16,32 @@
    [msui 仓 README](https://github.com/WangYiTao0/msui)（五步从零到跑起来）。
    对应本仓：`requirements.txt` 里那行钉版本 wheel URL、`counter.py` 的
    三步启动与 `CounterApi` 桥、`pages/`、`tests/test_style_gate.py`。
+
+3. **mskit 后端底座契约**——见 [mskit README](https://github.com/WangYiTao0/mskit)。
+   本仓钉公开 wheel：mskit 0.1.0 + msui 0.17.0。
+
+## 四项基础功能
+
+- 界面运行日志与按天日志来自同一个 `mskit.runlog.RunLog`，保留 30 天，启动与跨天自动清理。
+- 日志区「导出诊断日志」与 CLI `diag` 复用 `Runtime.export()`，默认保存到数据目录的 `diag/`。
+  包里是 `summary.json` 与最近 7 份按天日志，日志上限 5 MiB；不会打包计数数据库或其他业务文件。
+  用户主目录与系统用户名自动脱敏；接入真实业务时须向 `extra_secrets` 传入可能出现的姓名、工号、密钥。
+  原始日志仍保留技术详情，发给维护人员应使用导出的脱敏包。
+- 启动业务前安装主线程和后台线程异常钩子；桥异常落日志并返回安全中文提示。
+- 顶部 `.app-version` 与窗口标题从 `pyproject.toml` 取版本，冻结产物随包携带同一份文件。
+
+数据目录优先取 CLI `--data-dir`，其次 `MSLAUNCHPAD_DATA_DIR`。直接启动的日志回退到用户主目录下
+`.tool-counter/`，不写源码目录或 exe 旁。定时任务仍须由客户端明确提供数据目录；CLI 未指定目录时
+保留原有临时计数行为（每次进程从零开始），日志仍落回退目录。`status` 也会留下启动日志。
+
+```sh
+python counter.py diag --help
+python counter.py diag --data-dir /tmp/counter-demo --json
+python counter.py diag --data-dir /tmp/counter-demo --out /tmp/counter-demo.zip --json
+```
+
+`--out` 指定 zip 文件路径，省略时自动生成不重名文件；指定已有文件会覆盖它。
+`--json` 只向 stdout 输出一条 JSON，失败退出码 1，参数错误 2。CLI 不导入或启动 pywebview。
 
 ## 本仓演示的范式
 
@@ -35,7 +61,7 @@
   EXE 挂上）和总程序工具列表用的 `assets/icon.png`（256×256，`miniprog.toml` 的
   `icon` 指向它），两份入仓；`tests/test_icon_gate.py` 调 msui 的图标检查盯着。
 - **打包对 msui 零资源配置**：`Tool_Counter.spec` 的 `datas` 只声明本仓自己的
-  `pages/`，msui 的样式与元数据由包自带 hook 收齐。
+  `pages/` 与版本真源 `pyproject.toml`，msui 的样式与元数据由包自带 hook 收齐。
 - **无人值守冒烟**：`APP_SMOKE=1` 隐藏开窗、自动点一次按钮核对显示/样式/
   msui 版本横幅、主题按钮从浅色切深色再切回后自关（照 msui examples 的做法扩展了断言）。
 
@@ -51,7 +77,7 @@ APP_SMOKE=1 .venv/bin/python counter.py   # 隐藏冒烟（不上屏）
 
 ## 发版清单
 
-1. 改 `counter.py` 里的 `__version__` 常量（`tests/test_counter.py` 的版本断言一起改）；
+1. 只改 `pyproject.toml` 的版本并更新 `CHANGELOG.md`，单独提交升版；
    想让新版本在界面上一眼可辨时，再改 `CLICK_INCREMENT` 常量。
 2. `git commit`。
 3. 打 tag，格式 **`v<版本号>`**（如 `v1.3.0`），`git push` 该 tag 触发 CI。

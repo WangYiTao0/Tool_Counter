@@ -19,7 +19,7 @@ tokens.css / base.css / tokens-light.css / theme.js / runlog.js 由 ``copy_asset
 图标只开一扇窗，第二个进程把已开的那扇带到前台后自己静默退出。这不是本仓
 的装饰而是接入契约 §2.1 的硬要求，msui 起 0.7.0 这个参数必填。
 
-发新版时只改下面两个常量附近：`__version__`（窗口标题读它）与
+发新版时版本只改 pyproject.toml；演示点击变化可改
 `CLICK_INCREMENT`（每次点击的增量，按钮文字「+N」由页面从状态推导）。
 
 环境变量 APP_SMOKE=1 时隐藏开窗、:class:`msui.testing.SmokeDriver`
@@ -36,16 +36,30 @@ import os
 import sqlite3
 import sys
 import traceback
+import tomllib
+from uuid import uuid4
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from msui import single_instance
+from mskit import single_instance
+from mskit.paths import data_dir as kit_data_dir, logs_dir
+from mskit.runlog import RunLog
+from mskit.diag import export_diagnostic_zip
+from mskit.crash import install_exception_hooks
 from msui.bridge import Serializer
 from msui.resources import copy_assets
 from msui.shell import run
 
-__version__ = "1.8.2"
+
+def app_version() -> str:
+    """源码与冻结产物都读取同一份随包携带的版本真源。"""
+    root = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+    with (root / "pyproject.toml").open("rb") as source:
+        return tomllib.load(source)["project"]["version"]
+
+
+__version__ = app_version()
 
 # 本工具的 id，与 miniprog.toml 的 id 一字不差：单实例锁按它建（手动那条路与
 # 无头那条路必须用同一个值，否则两条路各锁各的，等于没锁）。
@@ -72,7 +86,41 @@ CLICK_INCREMENT = 3
 # 本仓钉死的 msui 版本，与 requirements.txt 的 wheel URL 一致；升级 msui
 # 时两处一起改。冒烟据此断言横幅——证明冻结产物带的确实是钉的这一版，
 # 而不只是「随便哪一版落了地」。
-MSUI_PINNED = "0.13.0"
+MSUI_PINNED = "0.17.0"
+
+
+class Runtime:
+    """GUI、CLI 与定时入口共用底座；显式目录优先于客户端环境变量。"""
+
+    def __init__(self, target: Path | None = None) -> None:
+        self.data = target if target is not None else kit_data_dir(fallback=Path.home() / ".tool-counter")
+        # logs_dir 的 base_dir 是 fallback；显式 CLI 目录必须压过环境变量。
+        self.logs = logs_dir(base_dir=self.data) if target is None else target / "logs"
+        self.runlog = RunLog(log_dir=self.logs, retention_days=30)
+
+    def start(self, mode: str):
+        hooks = install_exception_hooks(
+            runlog=self.runlog, app_name="计数器",
+            on_error=lambda report: self.runlog.error(report.user_message),
+        )
+        self.runlog.info(f"计数器 v{__version__} 已启动（{mode}）")
+        return hooks
+
+    def export(self, output: Path | None = None, *, extra_secrets=()) -> dict:
+        """业务工具须把可能出现的姓名、工号等传入 extra_secrets。"""
+        self.runlog.info("正在导出脱敏诊断日志")
+        output = output if output is not None else self.data / "diag" / f"counter-diag-{uuid4().hex}.zip"
+        result = export_diagnostic_zip(
+            output, app_id=TOOL_ID, app_version=__version__, log_dir=self.logs,
+            extra_secrets=extra_secrets,
+        )
+        self.runlog.info("脱敏诊断日志已导出")
+        return result.to_dict()
+
+    def failure(self, action: str, exc: Exception) -> dict:
+        message = f"{action}失败，可能是目录无法写入或程序暂时异常。请重试；若仍失败，请联系维护人员查看运行日志。"
+        self.runlog.error(f"{message}\n{''.join(traceback.format_exception(exc))}")
+        return {"ok": False, "error": message}
 
 
 class CounterApi:
@@ -84,28 +132,55 @@ class CounterApi:
     不会攒成一队 +N。
     """
 
-    def __init__(self, count: int = 0) -> None:
+    def __init__(self, count: int = 0, runtime: Runtime | None = None) -> None:
+        self._runtime = runtime if runtime is not None else Runtime()
         self._count = count
         self._serial = Serializer()
 
     def _state(self) -> dict:
-        return {"count": self._count, "increment": CLICK_INCREMENT}
+        return {"count": self._count, "increment": CLICK_INCREMENT, "version": __version__}
 
     def get_state(self) -> dict:
         """页面加载后取初始状态（计数 + 增量，按钮文字由页面从增量推导）。"""
-        return self._serial.run(self._state)
+        return self._safe("读取计数", self._state)
 
     def click(self) -> dict:
         """点一次按钮：Python 侧计数 += CLICK_INCREMENT，返回新状态。"""
 
-        return self._click_many(1)
+        return self._safe("更新计数", lambda: self._change_count(1))
+
+    def _safe(self, action, operation) -> dict:
+        def guarded():
+            try:
+                return operation()
+            except Exception as exc:
+                return self._runtime.failure(action, exc)
+        return self._serial.run(guarded)
+
+    def reset(self) -> dict:
+        def clear():
+            self._count = 0
+            self._runtime.runlog.info("计数已清零")
+            return self._state()
+        return self._safe("清零", clear)
+
+    def get_log(self, since: int = 0) -> dict:
+        # RunLog 自己线程安全，轮询不与业务抢 Serializer。
+        try:
+            return self._runtime.runlog.since(since)
+        except Exception as exc:
+            return self._runtime.failure("读取运行日志", exc)
+
+    def export_log(self) -> dict:
+        return self._safe("导出诊断日志", lambda: {"ok": True, **self._runtime.export()})
+
+    def _change_count(self, times: int) -> dict:
+        self._count += CLICK_INCREMENT * times
+        self._runtime.runlog.info(f"计数增加 {CLICK_INCREMENT * times}，当前计数 {self._count}")
+        return self._state()
 
     def _click_many(self, times: int) -> dict:
-        def _do() -> dict:
-            self._count += CLICK_INCREMENT * times
-            return self._state()
-
-        return self._serial.run(_do)
+        return self._serial.run(lambda: self._change_count(times))
 
 
 def page_dir() -> Path:
@@ -126,7 +201,7 @@ def data_dir() -> Path | None:
     return Path(raw) if raw else None
 
 
-def run_headless() -> None:
+def run_headless(runtime: Runtime | None = None) -> None:
     """无头跑一次（契约 §2.4 的无头义务）。**照抄这段时请换掉中间那句业务。**
 
     收到无头信号意味着此刻没有人在看屏幕：客户端在定时路径上背着用户拉起我们，
@@ -150,6 +225,7 @@ def run_headless() -> None:
     运行记录。真实业务工具应该把 ``_append_run_log`` 换成自己该干的活（生成
     快照、归档记录），另外三件事原样保留。
     """
+    runtime = runtime if runtime is not None else Runtime()
     try:
         _force_utf8_stdio()
 
@@ -170,10 +246,12 @@ def run_headless() -> None:
             raise SystemExit(EXIT_NOT_CONFIGURED)
 
         line = _append_run_log(target)
+        runtime.runlog.info("定时任务已完成：" + line)
         print(f"Counter v{__version__} 无头跑完一次：{line}")
     except SystemExit:
         raise
-    except Exception:
+    except Exception as exc:
+        runtime.failure("定时运行", exc)
         traceback.print_exc()
         raise SystemExit(1)
 
@@ -218,15 +296,17 @@ def make_smoke_script(api: CounterApi, serve_dir: Path):
 
 
 def main() -> None:
+    runtime = Runtime()
+    runtime.start("定时任务" if os.environ.get(HEADLESS_SIGNAL_ENV, "").strip() == "1" else "界面")
     # 无头信号判在最前面（契约 §2.4）：晚一步就会先 copy_assets、先建窗口对象，
     # 而这一趟根本不该有窗口。冒烟（APP_SMOKE）走的是**另一条**路——它跑的是
     # 测试脚本不是业务，两者不能合并成一个条件。
     if os.environ.get(HEADLESS_SIGNAL_ENV, "").strip() == "1":
-        run_headless()
+        run_headless(runtime)
         return
 
     serve_dir = copy_assets(page_dir())  # 每次启动覆盖落样式，页面永远跟着装的这版 msui 走
-    api = CounterApi()
+    api = CounterApi(runtime=runtime)
     driver = None
     if os.environ.get("APP_SMOKE") == "1":
         from msui.testing import SmokeDriver
@@ -261,6 +341,7 @@ def _cli_parser():
         "click": "按点击次数增加计数",
         "reset": "将计数归零",
         "headless-run": "向数据目录追加一条无头运行记录",
+        "diag": "导出脱敏诊断日志压缩包",
     }
     prog = Path(sys.executable).name if getattr(sys, "frozen", False) else "python counter.py"
     common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
@@ -282,6 +363,8 @@ def _cli_parser():
         sub = commands.add_parser(name, description=description, help=description,
                                   epilog=f"示例\n  {example}\n  {example} --json", **options)
         sub.set_defaults(help_parser=sub)
+        if name == "diag":
+            sub.add_argument("--out", metavar="ZIP", help="诊断包保存路径，默认数据目录下 diag/ 中的新文件")
         if name == "click":
             sub.add_argument("--times", metavar="N", default="1", help="点击次数，须为正整数，默认 1")
     return parser
@@ -304,21 +387,30 @@ def _current_count(target: Path | None) -> int:
         return _read_count(db) if exists else 0
 
 
-def _update_count(target: Path | None, times: int) -> dict:
+def _update_count(target: Path | None, times: int, runtime: Runtime) -> dict:
     # reset 使用新计数器的初始状态；click 与 GUI 共用增量运算。
+    def change(count):
+        api = CounterApi(count, runtime)
+        state = api._click_many(times)["data"] if times else api.reset()["data"]
+        return {key: state[key] for key in ("count", "increment")}
+
     if target is None:
-        return CounterApi()._click_many(times)["data"]
+        return change(0)
     target.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(target / "counter.sqlite3")) as db, db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY, count TEXT NOT NULL)")
-        api = CounterApi(_read_count(db) if times else 0)
-        state = api._click_many(times)["data"]
+        state = change(_read_count(db) if times else 0)
         db.execute("INSERT OR REPLACE INTO counter VALUES (1, ?)", (str(state["count"]),))
         return state
 
 
-def _cli_data(args, target: Path | None) -> dict:
+def _cli_data(args, target: Path | None, runtime: Runtime) -> dict:
+    if args.command == "diag":
+        raw_out = getattr(args, "out", None)
+        if raw_out is not None and not raw_out.strip():
+            raise _UsageError("--out 需要非空文件路径")
+        return runtime.export(Path(raw_out) if raw_out is not None else None)
     if args.command == "status":
         lines = 0
         if target is not None:
@@ -333,16 +425,18 @@ def _cli_data(args, target: Path | None) -> dict:
     if args.command == "headless-run":
         if target is None:
             raise _MissingDataDir(f"缺少数据目录，请指定 --data-dir 或设置 {TOOL_DATA_DIR_ENV}")
-        return {"line": _append_run_log(target), "log_path": str(target / HEADLESS_RUN_LOG_NAME)}
+        line = _append_run_log(target)
+        runtime.runlog.info("无头任务已完成：" + line)
+        return {"line": line, "log_path": str(target / HEADLESS_RUN_LOG_NAME)}
     if args.command == "reset":
-        return _update_count(target, 0)
+        return _update_count(target, 0, runtime)
     try:
         times = int(args.times)
     except ValueError:
         times = 0
     if times <= 0:
         raise _UsageError("--times 必须为正整数")
-    return {**_update_count(target, times), "times": times}
+    return {**_update_count(target, times, runtime), "times": times}
 
 
 class _MissingDataDir(ValueError):
@@ -381,6 +475,8 @@ def _restore_windowed_streams() -> None:
 
 def run_cli(argv: list[str]) -> int:
     json_mode = "--json" in argv
+    runtime = None
+    hooks = None
     try:
         _restore_windowed_streams()
         _force_utf8_stdio()
@@ -394,7 +490,10 @@ def run_cli(argv: list[str]) -> int:
             raw_dir = getattr(args, "data_dir", None)
             if raw_dir is not None and not raw_dir.strip():
                 raise _UsageError("--data-dir 需要非空路径")
-            data = _cli_data(args, Path(raw_dir) if raw_dir is not None else data_dir())
+            target = Path(raw_dir) if raw_dir is not None else data_dir()
+            runtime = Runtime(target)
+            hooks = runtime.start("命令行")
+            data = _cli_data(args, target, runtime)
         if json_mode:
             print(json.dumps({"ok": True, "command": args.command or "help", "data": data},
                              ensure_ascii=False))
@@ -409,7 +508,11 @@ def run_cli(argv: list[str]) -> int:
     except _MissingDataDir as exc:
         code, reason = EXIT_NOT_CONFIGURED, str(exc)
     except Exception as exc:  # noqa: BLE001 - 冻结窗口程序的 CLI 边界必须将异常转为退出码
-        code, reason = 1, f"执行失败：{exc}"
+        runtime = runtime if runtime is not None else Runtime()
+        code, reason = 1, runtime.failure("执行", exc)["error"]
+    finally:
+        if hooks is not None:
+            hooks.uninstall()
     if json_mode:
         print(json.dumps({"ok": False, "error": reason}, ensure_ascii=False))
     else:

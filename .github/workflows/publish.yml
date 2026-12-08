@@ -46,16 +46,12 @@ jobs:
         run: |
           $tagVer = "${{ github.ref_name }}".TrimStart("v")
           $code = @'
-          import re
           import sys
           import tomllib
           from pathlib import Path
 
-          src = Path("counter.py").read_text(encoding="utf-8")
-          m = re.search(r'^__version__\s*=\s*"([^"]+)"', src, re.M)
-          assert m and m.group(1) == sys.argv[1], (
-              f"tag v{sys.argv[1]} 与 counter.__version__={m.group(1) if m else None} 不一致"
-          )
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          assert version == sys.argv[1], f"tag v{sys.argv[1]} 与 pyproject.toml 版本 {version} 不一致"
           meta = tomllib.loads(Path("miniprog.toml").read_text(encoding="utf-8"))
           assert meta["id"] == sys.argv[2], (
               f"miniprog.toml id={meta['id']} 与 TOOL_ID={sys.argv[2]} 不一致"

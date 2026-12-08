@@ -23,7 +23,7 @@ def test_initial_state_lives_in_python():
     api = CounterApi()
     assert api.get_state() == {
         "busy": False,
-        "data": {"count": 0, "increment": CLICK_INCREMENT},
+        "data": {"count": 0, "increment": CLICK_INCREMENT, "version": __version__},
     }
 
 
