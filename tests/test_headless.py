@@ -176,7 +176,7 @@ def test_the_headless_path_actually_switches_the_encoding(monkeypatch, tmp_path)
     """无头那条路**真的调了** ``_force_utf8_stdio``。
 
     上面两条验的是那个函数自己做得对，绕过了「谁来调它」这一步——把
-    ``run_headless`` 里那句删掉，它们照样全绿，而 Windows 上中文就变乱码了。
+    ``main`` 入口那句删掉，它们照样全绿，而 Windows 上中文就变乱码了。
     做 mutation 时正是这么漏的（该红没红），所以补这一条把调用本身钉住。
     """
     called: list[bool] = []

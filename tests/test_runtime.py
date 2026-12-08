@@ -293,7 +293,8 @@ runpy.run_path("counter.py", run_name="__main__")
 '''
     target = tmp_path / "runtime"
     env = {**os.environ, "MSLAUNCHPAD_SCHEDULED": scheduled,
-           "MSLAUNCHPAD_DATA_DIR": str(target), "APP_SMOKE": "1"}
+           "MSLAUNCHPAD_DATA_DIR": str(target), "APP_SMOKE": "1",
+           "PYTHONIOENCODING": "ascii"}
     result = subprocess.run([sys.executable, "-c", code, fault], cwd=ROOT, env=env,
                             capture_output=True, encoding="utf-8", timeout=15)
     assert result.returncode == 1

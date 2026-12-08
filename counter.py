@@ -269,8 +269,6 @@ def run_headless(runtime: Runtime | None = None) -> None:
     """
     runtime = runtime if runtime is not None else Runtime()
     try:
-        _force_utf8_stdio()
-
         # 自己判一次单实例（契约 §2.4 第 4 条）。这条路**不调 msui.shell.run**，
         # 所以也绕过了它的守卫 —— 用户手动开着 Counter 时定时到点，不判的话两个
         # 进程会同时写同一份 data。抢不到就退 4，客户端记「跳过：上一次仍在运行」，
@@ -342,8 +340,7 @@ def main() -> None:
     hooks = None
     try:
         _restore_windowed_streams()
-        if not scheduled:
-            _force_utf8_stdio()
+        _force_utf8_stdio()
         runtime = Runtime()
         hooks = runtime.start("定时任务" if scheduled else "界面")
         if scheduled:
