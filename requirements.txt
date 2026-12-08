@@ -1,3 +1,3 @@
-msui @ https://github.com/WangYiTao0/msui/releases/download/v0.17.0/msui-0.17.0-py3-none-any.whl
+msui @ https://github.com/WangYiTao0/msui/releases/download/v0.17.1/msui-0.17.1-py3-none-any.whl
 pyinstaller
-mskit @ https://github.com/WangYiTao0/mskit/releases/download/v0.1.0/mskit-0.1.0-py3-none-any.whl
+mskit @ https://github.com/WangYiTao0/mskit/releases/download/v0.1.1/mskit-0.1.1-py3-none-any.whl

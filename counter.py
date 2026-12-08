@@ -91,11 +91,13 @@ CLICK_INCREMENT = 3
 # 本仓钉死的 msui 版本，与 requirements.txt 的 wheel URL 一致；升级 msui
 # 时两处一起改。冒烟据此断言横幅——证明冻结产物带的确实是钉的这一版，
 # 而不只是「随便哪一版落了地」。
-MSUI_PINNED = "0.17.0"
+MSUI_PINNED = "0.17.1"
 
 
 def _native_error(message: str) -> None:
     """不依赖 webview 或主窗口，Windows 无控制台启动也能看到提示。"""
+    if "PYTEST_CURRENT_TEST" in os.environ or os.environ.get("CI"):
+        return
     import ctypes
     ctypes.windll.user32.MessageBoxW(None, message, "计数器", 0x10)
 

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import tomllib
+from types import SimpleNamespace
 import zipfile
 from datetime import date, timedelta
 
@@ -15,6 +16,23 @@ from msui import testing as gate
 import counter
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("automation", ["PYTEST_CURRENT_TEST", "CI", None])
+def test_native_dialog_is_only_available_outside_automation(monkeypatch, automation):
+    import ctypes
+
+    calls = []
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    if automation:
+        monkeypatch.setenv(automation, "1")
+    user32 = SimpleNamespace(MessageBoxW=lambda *args: calls.append(args))
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(user32=user32), raising=False)
+
+    counter._native_error(counter.CRASH_MESSAGE)
+
+    assert len(calls) == (0 if automation else 1)
 
 
 def logs(runtime):
@@ -99,7 +117,7 @@ def test_diag_cli_real_zip_and_no_webview(tmp_path):
         "assert 'webview' not in sys.modules; raise SystemExit(rc)"
     )
     result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env,
-                            capture_output=True, text=True, check=True)
+                            capture_output=True, encoding="utf-8", check=True)
     reply = json.loads(result.stdout)
     assert result.stderr == "" and reply["ok"] is True and reply["command"] == "diag"
     assert reply["data"]["zip_path"] == str(output)
@@ -107,7 +125,7 @@ def test_diag_cli_real_zip_and_no_webview(tmp_path):
     with zipfile.ZipFile(output) as archive:
         summary = json.loads(archive.read("summary.json"))
         assert summary["env"]["app_version"] == counter.__version__
-        assert summary["env"]["mskit_version"] == "0.1.0"
+        assert summary["env"]["mskit_version"] == "0.1.1"
         assert summary["env"]["msui_version"] == counter.MSUI_PINNED
         assert len(summary["log_files"]) == 1
 
@@ -143,16 +161,16 @@ def test_frozen_version_reads_bundled_source(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
     assert counter.app_version() == "9.8.7"
-    assert '"pyproject.toml"' in (ROOT / "Tool_Counter.spec").read_text()
+    assert '"pyproject.toml"' in (ROOT / "Tool_Counter.spec").read_text(encoding="utf-8")
 
 
 def test_visible_version_and_log_ui():
-    html = (ROOT / "pages/index.html").read_text()
+    html = (ROOT / "pages/index.html").read_text(encoding="utf-8")
     assert 'class="app-version"' in html
     assert 'textContent = "v" + state.version' in html
     assert 'data-msui-export-log' in html and 'data-runlog="get_log"' in html
     assert '<script src="runlog.js"></script>' in html
-    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     assert counter.CounterApi().get_state()["data"]["version"] == version
     assert not gate.a11y_problems(ROOT / "pages")
 
