@@ -246,3 +246,48 @@ def test_windowed_failure_without_standard_streams(monkeypatch):
     monkeypatch.delenv(counter.HEADLESS_SIGNAL_ENV, raising=False)
     counter._notify_error(counter.CRASH_MESSAGE, gui=True)
     assert native == [counter.CRASH_MESSAGE]
+
+
+@pytest.mark.parametrize("scheduled", ["0", "1"])
+@pytest.mark.parametrize("fault", ["permission", "missing", "malformed"])
+def test_version_file_failure_at_script_entry_is_safe(tmp_path, scheduled, fault):
+    """在导入之前注入故障，真实入口必须提示中文并将技术详情落盘。"""
+    code = r'''
+import io
+import pathlib
+import runpy
+import sys
+
+original_open = pathlib.Path.open
+fault = sys.argv.pop()
+def broken_open(path, *args, **kwargs):
+    if path.name == "pyproject.toml":
+        if fault == "permission":
+            raise PermissionError("/private/SecretEmployee/pyproject.toml")
+        if fault == "missing":
+            raise FileNotFoundError("/private/SecretEmployee/pyproject.toml")
+        return io.BytesIO(b"[project\n/private/SecretEmployee")
+    return original_open(path, *args, **kwargs)
+pathlib.Path.open = broken_open
+import counter  # 导入本身不得触发版本文件读取。
+sys.argv = ["counter.py"]
+runpy.run_path("counter.py", run_name="__main__")
+'''
+    target = tmp_path / "runtime"
+    env = {**os.environ, "MSLAUNCHPAD_SCHEDULED": scheduled,
+           "MSLAUNCHPAD_DATA_DIR": str(target), "APP_SMOKE": "1"}
+    result = subprocess.run([sys.executable, "-c", code, fault], cwd=ROOT, env=env,
+                            capture_output=True, encoding="utf-8", timeout=15)
+    assert result.returncode == 1
+    visible = result.stdout + result.stderr
+    assert "程序启动或运行遇到异常" in visible and "diag" in visible
+    assert all(word not in visible for word in
+               ("Traceback", "PermissionError", "FileNotFoundError", "TOMLDecodeError",
+                "SecretEmployee", str(ROOT)))
+    technical = "\n".join(p.read_text(encoding="utf-8") for p in (target / "logs").glob("*.log"))
+    exception = {"permission": "PermissionError", "missing": "FileNotFoundError",
+                 "malformed": "TOMLDecodeError"}[fault]
+    assert exception in technical and "Traceback" in technical
+    if fault != "malformed":
+        assert "/private/SecretEmployee/pyproject.toml" in technical
+    assert not (target / counter.HEADLESS_RUN_LOG_NAME).exists()

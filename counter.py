@@ -59,7 +59,12 @@ def app_version() -> str:
         return tomllib.load(source)["project"]["version"]
 
 
-__version__ = app_version()
+def __getattr__(name: str):
+    # 保留外部读取 counter.__version__ 的兼容入口；单纯导入模块不读磁盘。
+    if name == "__version__":
+        return app_version()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # 本工具的 id，与 miniprog.toml 的 id 一字不差：单实例锁按它建（手动那条路与
 # 无头那条路必须用同一个值，否则两条路各锁各的，等于没锁）。
@@ -124,6 +129,9 @@ class Runtime:
         self._technical_log = RunLog(log_dir=self.logs, retention_days=30)
 
     def start(self, mode: str):
+        # 在调用方的启动 try 内读取；失败时尚未安装钩子，避免残留全局状态。
+        version = app_version()
+
         def on_error(report):
             self.runlog.error(CRASH_MESSAGE)
             _notify_error(CRASH_MESSAGE, gui=mode == "界面")
@@ -131,7 +139,7 @@ class Runtime:
         hooks = install_exception_hooks(
             runlog=self._technical_log, app_name="计数器", on_error=on_error,
         )
-        self.runlog.info(f"计数器 v{__version__} 已启动（{mode}）")
+        self.runlog.info(f"计数器 v{version} 已启动（{mode}）")
         return hooks
 
     def export(self, output: Path | None = None, *, extra_secrets=()) -> dict:
@@ -139,7 +147,7 @@ class Runtime:
         self.runlog.info("正在导出脱敏诊断日志")
         output = output if output is not None else self.data / "diag" / f"counter-diag-{uuid4().hex}.zip"
         result = export_diagnostic_zip(
-            output, app_id=TOOL_ID, app_version=__version__, log_dir=self.logs,
+            output, app_id=TOOL_ID, app_version=app_version(), log_dir=self.logs,
             extra_secrets=extra_secrets,
         )
         self.runlog.info("脱敏诊断日志已导出")
@@ -170,7 +178,7 @@ class CounterApi:
         self._serial = Serializer()
 
     def _state(self) -> dict:
-        return {"count": self._count, "increment": CLICK_INCREMENT, "version": __version__}
+        return {"count": self._count, "increment": CLICK_INCREMENT, "version": app_version()}
 
     def get_state(self) -> dict:
         """页面加载后取初始状态（计数 + 增量，按钮文字由页面从增量推导）。"""
@@ -279,7 +287,7 @@ def run_headless(runtime: Runtime | None = None) -> None:
 
         line = _append_run_log(target)
         runtime.runlog.info("定时任务已完成：" + line)
-        print(f"Counter v{__version__} 无头跑完一次：{line}")
+        print(f"Counter v{app_version()} 无头跑完一次：{line}")
     except SystemExit:
         raise
     except Exception as exc:
@@ -322,7 +330,7 @@ def make_smoke_script(api: CounterApi, serve_dir: Path):
         serve_dir,
         click_increment=CLICK_INCREMENT,
         msui_pinned=MSUI_PINNED,
-        version=__version__,
+        version=app_version(),
     )
 
 
@@ -363,7 +371,7 @@ def _run_gui(runtime: Runtime) -> None:
     run(
         serve_dir / "index.html",
         js_api=api,
-        title=f"Counter v{__version__}",
+        title=f"Counter v{app_version()}",
         # 连点图标只开一扇窗（msui 起 0.7.0 必填）。值就是 miniprog.toml 的 id，
         # 别另起名字——守卫按它建全局唯一的锁，撞名的两个小程序会互相顶掉窗口。
         single_instance=TOOL_ID,
@@ -467,7 +475,7 @@ def _cli_data(args, target: Path | None, runtime: Runtime) -> dict:
                     lines = sum(1 for _ in log)
             except FileNotFoundError:
                 pass
-        return {"version": __version__, "tool_id": TOOL_ID, "click_increment": CLICK_INCREMENT,
+        return {"version": app_version(), "tool_id": TOOL_ID, "click_increment": CLICK_INCREMENT,
                 "count": _current_count(target), "data_dir": str(target) if target else None,
                 "headless_log_lines": lines}
     if args.command == "headless-run":
