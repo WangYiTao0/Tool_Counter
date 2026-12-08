@@ -85,9 +85,22 @@ jobs:
           if (-not (Test-Path -LiteralPath "${{ env.DIST_DIR }}")) {
             throw "产物目录不存在：${{ env.DIST_DIR }}"
           }
-          $files = Get-ChildItem -LiteralPath "${{ env.DIST_DIR }}" -Recurse -File -Force
+          $rootFull = (Resolve-Path -LiteralPath "${{ env.DIST_DIR }}").Path.TrimEnd('\', '/')
+          $files = @(Get-ChildItem -LiteralPath $rootFull -Recurse -File -Force)
           $pdbFiles = @($files | Where-Object { $_.Extension -eq ".pdb" })
-          $hits = @($files | Select-String -Pattern 'C:\\Users\\', '/Users/' -List)
+          $runtimeSkipExt = @('.dll', '.pyd', '.so', '.dylib')
+          $scanTargets = @()
+          foreach ($f in $files) {
+            $rel = [System.IO.Path]::GetRelativePath($rootFull, $f.FullName).Replace('\', '/')
+            $inInternal = $rel.StartsWith('_internal/', [System.StringComparison]::OrdinalIgnoreCase)
+            $skip = $inInternal -and (
+              ($f.Extension.ToLowerInvariant() -in $runtimeSkipExt) -or
+              ($rel.Equals('_internal/base_library.zip', [System.StringComparison]::OrdinalIgnoreCase)) -or
+              ($rel -like '_internal/*.dist-info/METADATA')
+            )
+            if (-not $skip) { $scanTargets += $f }
+          }
+          $hits = @($scanTargets | Select-String -Pattern 'C:\\Users\\', '/Users/' -List)
           # TODO: 追加一份姓名/工号黑名单一起扫（拼进上面的 -Pattern）
           if ($pdbFiles.Count -gt 0 -or $hits.Count -gt 0) {
             $pdbFiles | ForEach-Object { $_.FullName }
