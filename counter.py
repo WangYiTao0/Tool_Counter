@@ -38,7 +38,7 @@ import sys
 import traceback
 import tomllib
 from uuid import uuid4
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -89,6 +89,29 @@ CLICK_INCREMENT = 3
 MSUI_PINNED = "0.17.0"
 
 
+def _native_error(message: str) -> None:
+    """不依赖 webview 或主窗口，Windows 无控制台启动也能看到提示。"""
+    import ctypes
+    ctypes.windll.user32.MessageBoxW(None, message, "计数器", 0x10)
+
+
+def _notify_error(message: str, *, gui: bool = False) -> None:
+    # 先输出：原生提示不可用时仍保留安全的降级通道。
+    with suppress(Exception):
+        print(message, file=sys.stderr if sys.stderr is not None else sys.__stderr__, flush=True)
+    if (gui and sys.platform == "win32"
+            and os.environ.get(HEADLESS_SIGNAL_ENV, "").strip() != "1"
+            and os.environ.get("APP_SMOKE") != "1"):
+        with suppress(Exception):
+            _native_error(message)
+
+
+CRASH_MESSAGE = (
+    "程序启动或运行遇到异常，可能是文件访问受限或运行环境异常。"
+    "已记录日志，请重新尝试；仍失败可运行 diag 导出诊断日志发给维护者。"
+)
+
+
 class Runtime:
     """GUI、CLI 与定时入口共用底座；显式目录优先于客户端环境变量。"""
 
@@ -97,11 +120,16 @@ class Runtime:
         # logs_dir 的 base_dir 是 fallback；显式 CLI 目录必须压过环境变量。
         self.logs = logs_dir(base_dir=self.data) if target is None else target / "logs"
         self.runlog = RunLog(log_dir=self.logs, retention_days=30)
+        # 技术记录不接到 get_log；同一日志目录仍由 diag 自动收集并脱敏。
+        self._technical_log = RunLog(log_dir=self.logs, retention_days=30)
 
     def start(self, mode: str):
+        def on_error(report):
+            self.runlog.error(CRASH_MESSAGE)
+            _notify_error(CRASH_MESSAGE, gui=mode == "界面")
+
         hooks = install_exception_hooks(
-            runlog=self.runlog, app_name="计数器",
-            on_error=lambda report: self.runlog.error(report.user_message),
+            runlog=self._technical_log, app_name="计数器", on_error=on_error,
         )
         self.runlog.info(f"计数器 v{__version__} 已启动（{mode}）")
         return hooks
@@ -118,8 +146,12 @@ class Runtime:
         return result.to_dict()
 
     def failure(self, action: str, exc: Exception) -> dict:
-        message = f"{action}失败，可能是目录无法写入或程序暂时异常。请重试；若仍失败，请联系维护人员查看运行日志。"
-        self.runlog.error(f"{message}\n{''.join(traceback.format_exception(exc))}")
+        reason = ("目标位置没有写入权限或文件被占用，请换个位置重试"
+                  if isinstance(exc, PermissionError)
+                  else "可能是文件无法访问或运行环境异常，请重试")
+        message = f"{action}失败：{reason}；仍失败可运行 diag 导出诊断日志发给维护者。"
+        self._technical_log.error(f"{message}\n{''.join(traceback.format_exception(exc))}")
+        self.runlog.error(message)
         return {"ok": False, "error": message}
 
 
@@ -212,12 +244,12 @@ def run_headless(runtime: Runtime | None = None) -> None:
        返回，等于在没人看的时候弹窗；而且它返回后退出码仍是 0，客户端据此记
        「成功」，可这一趟什么都没做。见 MSLaunchpad#214。同时整个无头流程包在顶层
        ``try / except Exception`` 里：windowed（``console=False``）产物若放任未捕获
-       异常冒泡，会弹出模态 Win32 错误框永久挂死，必须把异常打印到 stderr 并退 1。
+       异常冒泡，会弹出模态 Win32 错误框永久挂死，必须落盘技术详情、输出中文提示到 stderr 并退 1。
     2. **UTF-8 stdio**。Windows 上标准输出默认跟着系统 ANSI 代码页走（简体中文
        机器上是 GBK），中文写进 ``stdout.log`` 会变成乱码，或者直接抛
        UnicodeEncodeError 把这一趟弄成「失败」。
     3. **退出码报告结果**。正常返回 = 0 = 成功；未配置退 3；已有实例在跑退 4；
-       其余意外异常打到 stderr 后退 1。
+       其余意外异常落盘并输出中文提示后退 1。
 
     Counter 是纯交互式计数器（``miniprog.toml`` 里 ``category = "gui"``），没有
     「到点该产出的东西」。契约说得清楚：能不能定时跑看的是就绪文件与无头义务，
@@ -251,8 +283,7 @@ def run_headless(runtime: Runtime | None = None) -> None:
     except SystemExit:
         raise
     except Exception as exc:
-        runtime.failure("定时运行", exc)
-        traceback.print_exc()
+        _notify_error(runtime.failure("定时运行", exc)["error"])
         raise SystemExit(1)
 
 
@@ -296,15 +327,32 @@ def make_smoke_script(api: CounterApi, serve_dir: Path):
 
 
 def main() -> None:
-    runtime = Runtime()
-    runtime.start("定时任务" if os.environ.get(HEADLESS_SIGNAL_ENV, "").strip() == "1" else "界面")
-    # 无头信号判在最前面（契约 §2.4）：晚一步就会先 copy_assets、先建窗口对象，
-    # 而这一趟根本不该有窗口。冒烟（APP_SMOKE）走的是**另一条**路——它跑的是
-    # 测试脚本不是业务，两者不能合并成一个条件。
-    if os.environ.get(HEADLESS_SIGNAL_ENV, "").strip() == "1":
-        run_headless(runtime)
-        return
+    scheduled = os.environ.get(HEADLESS_SIGNAL_ENV, "").strip() == "1"
+    runtime = None
+    hooks = None
+    try:
+        _restore_windowed_streams()
+        if not scheduled:
+            _force_utf8_stdio()
+        runtime = Runtime()
+        hooks = runtime.start("定时任务" if scheduled else "界面")
+        if scheduled:
+            run_headless(runtime)
+        else:
+            _run_gui(runtime)
+    except Exception as exc:
+        with suppress(Exception):
+            if runtime is None:
+                runtime = Runtime()
+            runtime.failure("启动或运行", exc)
+        _notify_error(CRASH_MESSAGE, gui=not scheduled)
+        raise SystemExit(1) from None
+    finally:
+        if hooks is not None:
+            hooks.uninstall()
 
+
+def _run_gui(runtime: Runtime) -> None:
     serve_dir = copy_assets(page_dir())  # 每次启动覆盖落样式，页面永远跟着装的这版 msui 走
     api = CounterApi(runtime=runtime)
     driver = None
@@ -508,15 +556,17 @@ def run_cli(argv: list[str]) -> int:
     except _MissingDataDir as exc:
         code, reason = EXIT_NOT_CONFIGURED, str(exc)
     except Exception as exc:  # noqa: BLE001 - 冻结窗口程序的 CLI 边界必须将异常转为退出码
-        runtime = runtime if runtime is not None else Runtime()
-        code, reason = 1, runtime.failure("执行", exc)["error"]
+        code, reason = 1, CRASH_MESSAGE
+        with suppress(Exception):
+            runtime = runtime if runtime is not None else Runtime()
+            reason = runtime.failure("执行", exc)["error"]
     finally:
         if hooks is not None:
             hooks.uninstall()
     if json_mode:
         print(json.dumps({"ok": False, "error": reason}, ensure_ascii=False))
-    else:
-        print(reason, file=sys.stderr)
+    if not json_mode or code == 1:
+        _notify_error(reason)
     return code
 
 

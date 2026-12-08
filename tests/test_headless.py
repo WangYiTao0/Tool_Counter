@@ -321,8 +321,8 @@ def test_headless_permission_error_exits_one_without_propagating(monkeypatch, tm
 
     assert excinfo.value.code == 1
     err = capsys.readouterr().err
-    assert "PermissionError" in err
-    assert "模拟数据目录无写权限" in err
+    assert "PermissionError" not in err
+    assert "没有写入权限" in err
 
 
 def test_headless_os_error_on_file_as_data_dir_exits_one(monkeypatch, tmp_path, capsys):
@@ -338,5 +338,5 @@ def test_headless_os_error_on_file_as_data_dir_exits_one(monkeypatch, tmp_path, 
 
     assert excinfo.value.code == 1
     err = capsys.readouterr().err
-    assert "Traceback" in err
-    assert "FileExistsError" in err or "NotADirectoryError" in err or "OSError" in err
+    assert "Traceback" not in err
+    assert "失败" in err and "diag" in err

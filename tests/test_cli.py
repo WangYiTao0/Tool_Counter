@@ -26,7 +26,7 @@ def cli(tmp_path, monkeypatch):
         )
         assert result.returncode == code, result
         if "--json" in args:
-            assert result.stderr == ""
+            assert ("diag" in result.stderr) if code == 1 else result.stderr == ""
             assert len(result.stdout.splitlines()) == 1
             reply = json.loads(result.stdout)
             if code:

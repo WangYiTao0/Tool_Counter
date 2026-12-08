@@ -155,3 +155,94 @@ def test_visible_version_and_log_ui():
     version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
     assert counter.CounterApi().get_state()["data"]["version"] == version
     assert not gate.a11y_problems(ROOT / "pages")
+
+
+@pytest.mark.parametrize("boundary", ["copy_assets", "run"])
+def test_startup_failure_is_visible(tmp_path, monkeypatch, capsys, boundary):
+    monkeypatch.delenv(counter.HEADLESS_SIGNAL_ENV, raising=False)
+    monkeypatch.setattr(counter, "copy_assets", lambda path: path)
+    def fail(*args, **kwargs):
+        raise PermissionError(r"C:\Users\Alice\secret.xlsx")
+    monkeypatch.setattr(counter, boundary, fail)
+    with pytest.raises(SystemExit) as error:
+        counter.main()
+    assert error.value.code == 1
+    text = capsys.readouterr().err
+    assert "启动" in text and "diag" in text
+    assert "PermissionError" not in text and "Alice" not in text
+
+
+def test_export_failure_ui_is_safe_but_diagnostics_keep_details(tmp_path, monkeypatch):
+    runtime = counter.Runtime(tmp_path)
+    api = counter.CounterApi(runtime=runtime)
+    def fail(*args, **kwargs):
+        raise PermissionError(r"C:\Users\Alice\secret.xlsx")
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "export", fail)
+        api.export_log()
+    text = json.dumps(api.get_log(), ensure_ascii=False)
+    assert "导出诊断日志失败" in text and "权限" in text
+    assert all(word not in text for word in ("Traceback", "PermissionError", "Alice", "secret.xlsx"))
+    assert "PermissionError" in logs(runtime)
+    with zipfile.ZipFile(runtime.export()["zip_path"]) as archive:
+        diagnostic = "\n".join(archive.read(name).decode() for name in archive.namelist())
+    assert "PermissionError" in diagnostic and "Alice" not in diagnostic
+
+
+@pytest.mark.parametrize("mode", ["界面", "命令行", "定时任务"])
+def test_crash_hook_has_independent_safe_notification(tmp_path, monkeypatch, capsys, mode):
+    native = []
+    monkeypatch.setattr(counter.sys, "platform", "win32")
+    monkeypatch.setattr(counter, "_native_error", native.append)
+    monkeypatch.delenv(counter.HEADLESS_SIGNAL_ENV, raising=False)
+    runtime = counter.Runtime(tmp_path)
+    hooks = runtime.start(mode)
+    try:
+        # 没有创建主窗口；主窗口销毁后也不需要引用窗口才能通知。
+        sys.excepthook(PermissionError, PermissionError(r"C:\Users\Alice\secret.xlsx"), None)
+    finally:
+        hooks.uninstall()
+    text = capsys.readouterr().err
+    assert "diag" in text and "异常" in text
+    assert bool(native) == (mode == "界面")
+    ui = json.dumps(counter.CounterApi(runtime=runtime).get_log(), ensure_ascii=False)
+    assert all(word not in ui + text for word in ("Traceback", "PermissionError", "Alice"))
+    assert "PermissionError" in logs(runtime)
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_startup_native_fallback_and_scheduled_suppression(tmp_path, monkeypatch, capsys, scheduled):
+    native = []
+    monkeypatch.setattr(counter.sys, "platform", "win32")
+    monkeypatch.setattr(counter, "_native_error", native.append)
+    monkeypatch.setenv(counter.HEADLESS_SIGNAL_ENV, "1" if scheduled else "0")
+    def fail(*args, **kwargs):
+        raise RuntimeError("private detail")
+    monkeypatch.setattr(counter.Runtime, "start", fail)
+    with pytest.raises(SystemExit) as error:
+        counter.main()
+    assert error.value.code == 1
+    assert "diag" in capsys.readouterr().err
+    assert bool(native) == (not scheduled)
+
+
+def test_native_notification_failure_keeps_stderr(monkeypatch, capsys):
+    monkeypatch.setattr(counter.sys, "platform", "win32")
+    monkeypatch.delenv(counter.HEADLESS_SIGNAL_ENV, raising=False)
+    def fail(message):
+        raise OSError("native unavailable")
+    monkeypatch.setattr(counter, "_native_error", fail)
+    counter._notify_error(counter.CRASH_MESSAGE, gui=True)
+    assert "diag" in capsys.readouterr().err
+
+
+def test_windowed_failure_without_standard_streams(monkeypatch):
+    native = []
+    monkeypatch.setattr(counter.sys, "platform", "win32")
+    monkeypatch.setattr(counter.sys, "stderr", None)
+    monkeypatch.setattr(counter.sys, "__stderr__", None)
+    monkeypatch.setattr(counter.sys, "stdout", None)
+    monkeypatch.setattr(counter, "_native_error", native.append)
+    monkeypatch.delenv(counter.HEADLESS_SIGNAL_ENV, raising=False)
+    counter._notify_error(counter.CRASH_MESSAGE, gui=True)
+    assert native == [counter.CRASH_MESSAGE]
