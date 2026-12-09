@@ -18,9 +18,10 @@
 # （mslaunchpad-publish，见接入契约 §4.1）。
 name: publish
 
+# 默认改由 Studio VM 跑 `MSLaunchpad/build_windows/local_publish.py` 本地打包发布（0 云端费用）；
+# 此处保留 workflow_dispatch 仅作云端手动兜底，手动运行需在 GitHub Actions 页面选择对应 v* Tag。
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
 
 env:
   TOOL_ID: counter                         # 改成本工具 id（要与 miniprog.toml 里的 id 一致）
