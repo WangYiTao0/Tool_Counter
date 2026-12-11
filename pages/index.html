@@ -32,13 +32,13 @@
   <!-- .actions：按钮横排、间距走档；.center 让它对齐到主读数的正下方。 -->
   <div class="card actions center">
     <!-- 按钮文字「+N」由 JS 从后端状态里的 increment 推导，发新版只改 Python 常量 -->
-    <button class="primary counter-action" id="add" type="button" disabled aria-label="正在加载计数">+</button>
+    <button class="primary counter-action" id="add" type="button" disabled aria-label="正在加载计数" data-msui-action="counter_add">+</button>
   </div>
-  <div class="actions center"><button id="reset" type="button" disabled>清零</button></div>
+  <div class="actions center"><button id="reset" type="button" disabled data-msui-action="counter_reset">清零</button></div>
   <!-- 桥异常兜底提示：默认 hidden 收起，失败时给出原因与重试入口（绝不用 alert/confirm） -->
   <p class="notice error" id="error" role="alert" hidden>
     <span id="error-text"></span>
-    <button class="error-retry" id="retry" type="button">重试</button>
+    <button class="error-retry" id="retry" type="button" data-msui-action="counter_retry">重试</button>
   </p>
   <section class="runlog" data-runlog="get_log">
     <div class="eyebrow"><span class="t">运行日志</span><span class="n" data-runlog-count></span><span class="grow"></span><button type="button" data-msui-export-log>导出诊断日志</button><button type="button" data-runlog-clear>清空显示</button><button type="button" data-runlog-toggle aria-expanded="true">折叠</button></div>

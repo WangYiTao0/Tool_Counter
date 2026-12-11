@@ -313,3 +313,130 @@ runpy.run_path("counter.py", run_name="__main__")
     if fault != "malformed":
         assert "/private/SecretEmployee/pyproject.toml" in technical
     assert not (target / counter.HEADLESS_RUN_LOG_NAME).exists()
+
+
+def test_export_defaults_to_mocked_desktop_and_fallback_when_unwritable(tmp_path, monkeypatch):
+    fake_desktop = tmp_path / "mock-desktop"
+    fake_desktop.mkdir()
+    monkeypatch.setattr("mskit.diag.desktop_dir", lambda: fake_desktop)
+
+    runtime = counter.Runtime(tmp_path / "data")
+    result = runtime.export()
+    exported = Path(result["zip_path"])
+    assert exported.parent == fake_desktop
+    assert exported.name.startswith("counter-diag-") and exported.suffix == ".zip"
+    assert exported.is_file()
+
+    # 桌面不可写时，未显式传 output 必须自动降级到 data/diag/
+    real_export = counter.export_diagnostic_zip
+
+    def fail_on_desktop(output_path=None, **kwargs):
+        if output_path is not None and Path(output_path).parent == fake_desktop:
+            raise OSError("desktop readonly")
+        return real_export(output_path, **kwargs)
+
+    monkeypatch.setattr(counter, "export_diagnostic_zip", fail_on_desktop)
+    fallback_res = runtime.export()
+    fallback_path = Path(fallback_res["zip_path"])
+    assert fallback_path.parent == runtime.data / "diag"
+    assert fallback_path.is_file()
+
+    # 桌面不可用（返回 None）时同样降级到 data/diag/
+    monkeypatch.setattr(counter, "export_diagnostic_zip", real_export)
+    monkeypatch.setattr("mskit.diag.desktop_dir", lambda: None)
+    none_res = runtime.export()
+    assert Path(none_res["zip_path"]).parent == runtime.data / "diag"
+
+    # 显式传 output 不可写时绝不静默降级
+    blocker = tmp_path / "not-a-dir"
+    blocker.touch()
+    with pytest.raises(OSError):
+        runtime.export(blocker / "explicit.zip")
+
+
+def test_gui_export_uses_reveal_true_and_cli_keeps_reveal_false(tmp_path, monkeypatch):
+    reveal_calls: list[bool] = []
+    real_export = counter.export_diagnostic_zip
+
+    def spy_export(output_path=None, **kwargs):
+        reveal_calls.append(bool(kwargs.get("reveal", False)))
+        return real_export(output_path, **{**kwargs, "reveal": False})
+
+    monkeypatch.setattr(counter, "export_diagnostic_zip", spy_export)
+    monkeypatch.setattr("mskit.diag.desktop_dir", lambda: None)
+
+    runtime = counter.Runtime(tmp_path / "data")
+    api = counter.CounterApi(runtime=runtime)
+    gui_reply = api.export_log()
+    assert gui_reply["busy"] is False and gui_reply["data"]["ok"] is True
+    assert reveal_calls[-1] is True
+
+    out_zip = tmp_path / "cli-diag.zip"
+    rc = counter.run_cli(["diag", "--data-dir", str(tmp_path / "data"), "--out", str(out_zip), "--json"])
+    assert rc == 0
+    assert reveal_calls[-1] is False
+
+
+def test_action_log_bridge_frontend_and_zip_contents(tmp_path, monkeypatch):
+    monkeypatch.setattr("mskit.diag.desktop_dir", lambda: None)
+    runtime = counter.Runtime(tmp_path / "data")
+    api = counter.CounterApi(runtime=runtime)
+
+    secret = "EMP-998877"
+    api.click()
+    assert api.record_action("counter_add", target="add", detail={"note": f"user {secret}"}) == {"ok": True}
+    assert api.record_frontend_error(f"ReferenceError at C:\\Users\\Demo.User\\app.js {secret}", target="window") == {"ok": True}
+    assert api.record_action("   ") == {"ok": False}
+
+    # 业务失败动作必须记为 status="error"
+    def boom():
+        raise PermissionError(f"C:\\Users\\Demo.User\\{secret}")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(api, "_state", boom)
+        fail_reply = api.get_state()
+        assert fail_reply["data"]["ok"] is False
+
+    # 持锁期间 record_action / record_frontend_error 不受 Serializer 阻塞
+    def during_lock():
+        assert api.record_action("during_lock", target="btn") == {"ok": True}
+        assert api.record_frontend_error("locked-err", target="win") == {"ok": True}
+        return {"ok": True}
+
+    assert api._serial.run(during_lock, action="lock_test")["data"] == {"ok": True}
+
+    # actionlog 内部异常时前端上报静默降级
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.actionlog, "record", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("disk full")))
+        patch.setattr(runtime.actionlog, "record_frontend_error", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("disk full")))
+        assert api.record_action("noop") == {"ok": False}
+        assert api.record_frontend_error("err") == {"ok": False}
+
+    exported = runtime.export(extra_secrets=[secret])
+    with zipfile.ZipFile(exported["zip_path"]) as archive:
+        names = set(archive.namelist())
+        assert "summary.json" in names
+        assert "timeline.txt" in names
+        assert any(n.startswith("logs/") for n in names)
+        action_files = [n for n in names if n.startswith("actions/")]
+        assert action_files
+
+        summary = json.loads(archive.read("summary.json").decode("utf-8"))
+        assert summary["redacted"] is True
+        assert summary["action_files"] == sorted(action_files)
+
+        records = []
+        for af in action_files:
+            text = archive.read(af).decode("utf-8")
+            assert secret not in text and "Demo.User" not in text
+            for line in text.splitlines():
+                if line.strip():
+                    records.append(json.loads(line))
+        assert any(r["action"] == "更新计数" and r["source"] == "bridge" and r["status"] == "ok" for r in records)
+        assert any(r["action"] == "读取计数" and r["source"] == "bridge" and r["status"] == "error" for r in records)
+        assert any(r["action"] == "counter_add" and r["source"] == "ui" for r in records)
+        assert any(r["source"] == "frontend" and r["status"] == "error" for r in records)
+
+        timeline = archive.read("timeline.txt").decode("utf-8")
+        assert secret not in timeline and "Demo.User" not in timeline
+        assert "更新计数" in timeline and "counter_add" in timeline
