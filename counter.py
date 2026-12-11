@@ -35,17 +35,18 @@ import json
 import os
 import sqlite3
 import sys
+import time
 import traceback
 import tomllib
-from uuid import uuid4
 from contextlib import closing, suppress
 from datetime import datetime
 from pathlib import Path
 
 from mskit import single_instance
+from mskit.actionlog import ActionLog
 from mskit.paths import data_dir as kit_data_dir, logs_dir
 from mskit.runlog import RunLog
-from mskit.diag import export_diagnostic_zip
+from mskit.diag import default_diagnostic_zip_path, export_diagnostic_zip
 from mskit.crash import install_exception_hooks
 from msui.bridge import Serializer
 from msui.resources import copy_assets
@@ -91,7 +92,7 @@ CLICK_INCREMENT = 3
 # 本仓钉死的 msui 版本，与 requirements.txt 的 wheel URL 一致；升级 msui
 # 时两处一起改。冒烟据此断言横幅——证明冻结产物带的确实是钉的这一版，
 # 而不只是「随便哪一版落了地」。
-MSUI_PINNED = "0.17.1"
+MSUI_PINNED = "0.18.0"
 
 
 def _native_error(message: str) -> None:
@@ -129,6 +130,7 @@ class Runtime:
         self.runlog = RunLog(log_dir=self.logs, retention_days=30)
         # 技术记录不接到 get_log；同一日志目录仍由 diag 自动收集并脱敏。
         self._technical_log = RunLog(log_dir=self.logs, retention_days=30)
+        self.actionlog = ActionLog(log_dir=self.logs, retention_days=30)
 
     def start(self, mode: str):
         # 在调用方的启动 try 内读取；失败时尚未安装钩子，避免残留全局状态。
@@ -144,14 +146,46 @@ class Runtime:
         self.runlog.info(f"计数器 v{version} 已启动（{mode}）")
         return hooks
 
-    def export(self, output: Path | None = None, *, extra_secrets=()) -> dict:
+    def export(self, output: Path | None = None, *, extra_secrets=(), reveal: bool = False) -> dict:
         """业务工具须把可能出现的姓名、工号等传入 extra_secrets。"""
         self.runlog.info("正在导出脱敏诊断日志")
-        output = output if output is not None else self.data / "diag" / f"counter-diag-{uuid4().hex}.zip"
-        result = export_diagnostic_zip(
-            output, app_id=TOOL_ID, app_version=app_version(), log_dir=self.logs,
-            extra_secrets=extra_secrets,
-        )
+        version = app_version()
+        if output is not None:
+            result = export_diagnostic_zip(
+                output,
+                app_id=TOOL_ID,
+                app_version=version,
+                log_dir=self.logs,
+                action_log_dir=self.logs,
+                extra_secrets=extra_secrets,
+                reveal=reveal,
+            )
+        else:
+            target = default_diagnostic_zip_path(TOOL_ID, fallback_dir=self.data)
+            fallback_diag = self.data / "diag"
+            try:
+                result = export_diagnostic_zip(
+                    target,
+                    app_id=TOOL_ID,
+                    app_version=version,
+                    log_dir=self.logs,
+                    action_log_dir=self.logs,
+                    extra_secrets=extra_secrets,
+                    reveal=reveal,
+                )
+            except OSError:
+                if target.parent == fallback_diag:
+                    raise
+                fallback_target = _unique_zip_path(fallback_diag, target.stem)
+                result = export_diagnostic_zip(
+                    fallback_target,
+                    app_id=TOOL_ID,
+                    app_version=version,
+                    log_dir=self.logs,
+                    action_log_dir=self.logs,
+                    extra_secrets=extra_secrets,
+                    reveal=reveal,
+                )
         self.runlog.info("脱敏诊断日志已导出")
         return result.to_dict()
 
@@ -163,6 +197,72 @@ class Runtime:
         self._technical_log.error(f"{message}\n{''.join(traceback.format_exception(exc))}")
         self.runlog.error(message)
         return {"ok": False, "error": message}
+
+
+def _unique_zip_path(directory: Path, stem: str) -> Path:
+    candidate = directory / f"{stem}.zip"
+    if not candidate.exists():
+        return candidate
+    suffix = 2
+    while True:
+        candidate = directory / f"{stem}-{suffix}.zip"
+        if not candidate.exists():
+            return candidate
+        suffix += 1
+
+
+class _SafeSerializer(Serializer):
+    """接入 ActionLog 的桥接串行化器：业务返回 ok=False 或抛异常均记为 status="error"。"""
+
+    def __init__(self, runtime: Runtime) -> None:
+        super().__init__(action_log=None)
+        self._runtime = runtime
+
+    def _safe_record(self, action: str, *, target: str, status: str, duration_ms: int, detail) -> None:
+        actionlog = getattr(self._runtime, "actionlog", None)
+        if actionlog is None:
+            return
+        with suppress(Exception):
+            actionlog.record(
+                action,
+                source="bridge",
+                target=target,
+                status=status,
+                duration_ms=duration_ms,
+                detail=detail,
+            )
+
+    def run(self, call, *, action: str = "", target: str = "", detail=None) -> dict:
+        action_name = action.strip() or getattr(call, "__name__", "") or "bridge_call"
+        caught_exc: Exception | None = None
+        start = time.monotonic()
+
+        def guarded():
+            nonlocal caught_exc
+            try:
+                return call()
+            except Exception as exc:
+                caught_exc = exc
+                return self._runtime.failure(action_name, exc)
+
+        reply = super().run(guarded)
+        if reply.get("busy"):
+            self._safe_record(action_name, target=target, status="busy", duration_ms=0, detail=detail)
+            return reply
+
+        duration_ms = round((time.monotonic() - start) * 1000)
+        data = reply.get("data")
+        if caught_exc is not None:
+            err_detail: dict[str, object] = {"error_type": type(caught_exc).__name__}
+            if detail is not None:
+                err_detail["detail"] = detail
+            self._safe_record(action_name, target=target, status="error", duration_ms=duration_ms, detail=err_detail)
+        elif isinstance(data, dict) and data.get("ok") is False:
+            err_detail = detail if detail is not None else ({"error": str(data["error"])} if data.get("error") else None)
+            self._safe_record(action_name, target=target, status="error", duration_ms=duration_ms, detail=err_detail)
+        else:
+            self._safe_record(action_name, target=target, status="ok", duration_ms=duration_ms, detail=detail)
+        return reply
 
 
 class CounterApi:
@@ -177,7 +277,7 @@ class CounterApi:
     def __init__(self, count: int = 0, runtime: Runtime | None = None) -> None:
         self._runtime = runtime if runtime is not None else Runtime()
         self._count = count
-        self._serial = Serializer()
+        self._serial = _SafeSerializer(self._runtime)
 
     def _state(self) -> dict:
         return {"count": self._count, "increment": CLICK_INCREMENT, "version": app_version()}
@@ -192,12 +292,7 @@ class CounterApi:
         return self._safe("更新计数", lambda: self._change_count(1))
 
     def _safe(self, action, operation) -> dict:
-        def guarded():
-            try:
-                return operation()
-            except Exception as exc:
-                return self._runtime.failure(action, exc)
-        return self._serial.run(guarded)
+        return self._serial.run(operation, action=action)
 
     def reset(self) -> dict:
         def clear():
@@ -213,8 +308,36 @@ class CounterApi:
         except Exception as exc:
             return self._runtime.failure("读取运行日志", exc)
 
+    def record_frontend_error(self, message: str, target: str = "") -> dict:
+        """接收前端未捕获错误上报（不进 Serializer 锁，异常静默捕获）。"""
+        try:
+            self._runtime.actionlog.record_frontend_error(
+                str(message or ""),
+                target=str(target or ""),
+            )
+            return {"ok": True}
+        except Exception:  # noqa: BLE001 — 日志上报绝不中断前端
+            return {"ok": False}
+
+    def record_action(self, action: str, target: str = "", detail=None) -> dict:
+        """接收前端用户操作上报（不进 Serializer 锁，异常静默捕获）。"""
+        try:
+            act = str(action or "").strip()
+            if not act:
+                return {"ok": False}
+            self._runtime.actionlog.record(
+                act,
+                source="ui",
+                target=str(target or ""),
+                status="ok",
+                detail=detail,
+            )
+            return {"ok": True}
+        except Exception:  # noqa: BLE001 — 日志上报绝不中断前端
+            return {"ok": False}
+
     def export_log(self) -> dict:
-        return self._safe("导出诊断日志", lambda: {"ok": True, **self._runtime.export()})
+        return self._safe("导出诊断日志", lambda: {"ok": True, **self._runtime.export(reveal=True)})
 
     def _change_count(self, times: int) -> dict:
         self._count += CLICK_INCREMENT * times
@@ -222,7 +345,7 @@ class CounterApi:
         return self._state()
 
     def _click_many(self, times: int) -> dict:
-        return self._serial.run(lambda: self._change_count(times))
+        return self._serial.run(lambda: self._change_count(times), action="更新计数")
 
 
 def page_dir() -> Path:
@@ -360,6 +483,7 @@ def main() -> None:
 
 
 def _run_gui(runtime: Runtime) -> None:
+    runtime.actionlog.record("gui_start", source="lifecycle", status="info", detail={"version": app_version()})
     serve_dir = copy_assets(page_dir())  # 每次启动覆盖落样式，页面永远跟着装的这版 msui 走
     api = CounterApi(runtime=runtime)
     driver = None
@@ -419,7 +543,7 @@ def _cli_parser():
                                   epilog=f"示例\n  {example}\n  {example} --json", **options)
         sub.set_defaults(help_parser=sub)
         if name == "diag":
-            sub.add_argument("--out", metavar="ZIP", help="诊断包保存路径，默认数据目录下 diag/ 中的新文件")
+            sub.add_argument("--out", metavar="ZIP", help="诊断包保存路径，默认导出到桌面（不可写时降级到数据目录下 diag/）")
         if name == "click":
             sub.add_argument("--times", metavar="N", default="1", help="点击次数，须为正整数，默认 1")
     return parser
@@ -465,7 +589,7 @@ def _cli_data(args, target: Path | None, runtime: Runtime) -> dict:
         raw_out = getattr(args, "out", None)
         if raw_out is not None and not raw_out.strip():
             raise _UsageError("--out 需要非空文件路径")
-        return runtime.export(Path(raw_out) if raw_out is not None else None)
+        return runtime.export(Path(raw_out) if raw_out is not None else None, reveal=False)
     if args.command == "status":
         lines = 0
         if target is not None:

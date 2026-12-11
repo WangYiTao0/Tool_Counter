@@ -25,3 +25,15 @@ def test_requirements_and_smoke_pin_the_same_msui():
     assert m.group(1) == m.group(2) == MSUI_PINNED, (
         f"路径段 v{m.group(1)} / 文件名 {m.group(2)} / MSUI_PINNED {MSUI_PINNED} 三处不一致"
     )
+
+
+def test_requirements_pins_mskit_wheel():
+    line = next(
+        raw for raw in (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if raw.startswith("mskit")
+    )
+    m = re.search(r"/download/v([\d.]+)/mskit-([\d.]+)-py3-none-any\.whl$", line)
+    assert m, f"requirements.txt 的 mkit 行不是钉版本 wheel URL：{line!r}"
+    assert m.group(1) == m.group(2) == "0.2.0", (
+        f"mskit 路径段 v{m.group(1)} / 文件名 {m.group(2)} 与预期 0.2.0 不一致"
+    )
