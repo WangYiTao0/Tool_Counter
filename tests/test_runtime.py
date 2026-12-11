@@ -1,4 +1,5 @@
 """四项基础标配：真实落盘、真实 zip、故障信封与无窗口 CLI。"""
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -124,9 +125,11 @@ def test_diag_cli_real_zip_and_no_webview(tmp_path):
     assert not ignored.exists()
     with zipfile.ZipFile(output) as archive:
         summary = json.loads(archive.read("summary.json"))
+        mskit_version = importlib.metadata.version("mskit")
+        msui_version = importlib.metadata.version("msui")
         assert summary["env"]["app_version"] == counter.__version__
-        assert summary["env"]["mskit_version"] == "0.1.1"
-        assert summary["env"]["msui_version"] == counter.MSUI_PINNED
+        assert mskit_version and summary["env"]["mskit_version"] == mskit_version
+        assert msui_version and summary["env"]["msui_version"] == msui_version
         assert len(summary["log_files"]) == 1
 
 
