@@ -146,7 +146,7 @@ def sync_headless_ready(
 
 @contextmanager
 def _state_lock(target: Path):
-    """跨进程串行化 CLI 状态读写（POSIX flock / Windows msvcrt）。"""
+    """跨进程串行化 GUI 与 CLI 状态读写（POSIX flock / Windows msvcrt）。"""
     target.mkdir(parents=True, exist_ok=True)
     lock_path = target / ".counter.lock"
     with lock_path.open("a+b") as lock_file:
@@ -360,9 +360,7 @@ class CounterApi:
         self._store = _config_store(self._runtime.data)
         self._persist = persist
         if count is None and persist:
-            saved = self._store.load()
-            self._count = _valid_count(saved.get("count", 0))
-            self._increment = _valid_increment(saved.get("increment")) or CLICK_INCREMENT
+            self._count, self._increment = self._load_persisted()
         else:
             self._count = 0 if count is None else int(count)
             self._increment = CLICK_INCREMENT
@@ -371,14 +369,18 @@ class CounterApi:
     def _state(self) -> dict:
         return {"count": self._count, "increment": self._increment, "version": app_version()}
 
-    def _persist_state(self, *, ready: bool = True) -> None:
-        if not self._persist:
-            return
-        self._store.save({"count": self._count, "increment": self._increment})
+    def _load_persisted(self) -> tuple[int, int]:
+        saved = self._store.load()
+        count = _valid_count(saved.get("count", 0))
+        increment = _valid_increment(saved.get("increment")) or CLICK_INCREMENT
+        return count, increment
+
+    def _save_persisted(self, count: int, increment: int, *, ready: bool = True) -> None:
+        self._store.save({"count": count, "increment": increment})
         sync_headless_ready(
             self._runtime.data,
             ready=ready,
-            summary={"count": self._count, "increment": self._increment},
+            summary={"count": count, "increment": increment},
         )
 
     def get_state(self) -> dict:
@@ -395,8 +397,15 @@ class CounterApi:
 
     def reset(self) -> dict:
         def clear():
-            self._count = 0
-            self._persist_state(ready=True)
+            if self._persist:
+                with _state_lock(self._runtime.data):
+                    _, base_increment = self._load_persisted()
+                    new_count = 0
+                    self._save_persisted(new_count, base_increment, ready=True)
+                self._count = new_count
+                self._increment = base_increment
+            else:
+                self._count = 0
             self._runtime.runlog.info("计数已清零")
             return self._state()
         return self._safe("清零", clear)
@@ -404,11 +413,17 @@ class CounterApi:
     def reset_defaults(self) -> dict:
         """一键恢复默认配置：通过 ConfigStore.reset 原子写盘并清除 headless.json 就绪标记。"""
         def restore():
-            defaults = self._store.reset() if self._persist else {"count": 0, "increment": CLICK_INCREMENT}
-            self._count = _valid_count(defaults.get("count", 0))
-            self._increment = _valid_increment(defaults.get("increment")) or CLICK_INCREMENT
             if self._persist:
-                sync_headless_ready(self._runtime.data, ready=False)
+                with _state_lock(self._runtime.data):
+                    defaults = self._store.reset()
+                    new_count = _valid_count(defaults.get("count", 0))
+                    new_increment = _valid_increment(defaults.get("increment")) or CLICK_INCREMENT
+                    sync_headless_ready(self._runtime.data, ready=False)
+                self._count = new_count
+                self._increment = new_increment
+            else:
+                self._count = 0
+                self._increment = CLICK_INCREMENT
             self._runtime.runlog.info("已恢复默认配置")
             return self._state()
         return self._safe("恢复默认配置", restore)
@@ -452,9 +467,17 @@ class CounterApi:
         return self._safe("导出诊断日志", lambda: {"ok": True, **self._runtime.export(reveal=True)})
 
     def _change_count(self, times: int) -> dict:
-        delta = self._increment * times
-        self._count += delta
-        self._persist_state(ready=True)
+        if self._persist:
+            with _state_lock(self._runtime.data):
+                base_count, base_increment = self._load_persisted()
+                delta = base_increment * times
+                new_count = base_count + delta
+                self._save_persisted(new_count, base_increment, ready=True)
+            self._count = new_count
+            self._increment = base_increment
+        else:
+            delta = self._increment * times
+            self._count += delta
         self._runtime.runlog.info(f"计数增加 {delta}，当前计数 {self._count}")
         return self._state()
 
@@ -680,15 +703,16 @@ def _current_count(target: Path | None) -> int:
 
 
 def _update_count(target: Path | None, times: int, runtime: Runtime) -> dict:
-    # 无数据目录时仅内存演算、不落盘；有数据目录时通过 ConfigStore 原子写盘并加跨进程锁。
+    # 无数据目录时仅内存演算、不落盘；有数据目录时由 CounterApi 在跨进程锁内完成原子写盘。
     if target is None:
         api = CounterApi(0, runtime, persist=False)
         state = api._click_many(times)["data"] if times else api.reset()["data"]
         return {key: state[key] for key in ("count", "increment")}
-    with _state_lock(target):
-        api = CounterApi(runtime=runtime, persist=True)
-        state = api._click_many(times)["data"] if times else api.reset()["data"]
-        return {key: state[key] for key in ("count", "increment")}
+    api = CounterApi(runtime=runtime, persist=True)
+    state = api._click_many(times)["data"] if times else api.reset()["data"]
+    if state.get("ok") is False:
+        raise RuntimeError(state.get("error", "更新计数失败"))
+    return {key: state[key] for key in ("count", "increment")}
 
 
 def _cli_data(args, target: Path | None, runtime: Runtime) -> dict:
