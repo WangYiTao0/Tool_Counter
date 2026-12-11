@@ -33,17 +33,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sqlite3
 import sys
 import time
 import traceback
 import tomllib
-from contextlib import closing, suppress
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 
 from mskit import single_instance
 from mskit.actionlog import ActionLog
+from mskit.config import ConfigStore
+from mskit.files import atomic_write_json
 from mskit.paths import data_dir as kit_data_dir, logs_dir
 from mskit.runlog import RunLog
 from mskit.diag import default_diagnostic_zip_path, export_diagnostic_zip
@@ -80,6 +81,10 @@ TOOL_DATA_DIR_ENV = "MSLAUNCHPAD_DATA_DIR"
 # 真实业务工具应该换成自己该产出的东西。
 HEADLESS_RUN_LOG_NAME = "headless-runs.log"
 
+# 持久化配置与定时任务就绪文件（接入契约 §2.2 / §2.3）。
+CONFIG_FILE_NAME = "config.json"
+HEADLESS_READY_NAME = "headless.json"
+
 # 契约 §2.4 的退出码：3 = 未配置，4 = 已经有一个自己的实例在跑。
 EXIT_NOT_CONFIGURED = 3
 EXIT_ALREADY_RUNNING = 4
@@ -89,10 +94,80 @@ EXIT_ALREADY_RUNNING = 4
 # 发新版真的只改常量，页面不用跟着改。
 CLICK_INCREMENT = 3
 
-# 本仓钉死的 msui 版本，与 requirements.txt 的 wheel URL 一致；升级 msui
-# 时两处一起改。冒烟据此断言横幅——证明冻结产物带的确实是钉的这一版，
+# 本仓钉死的 msui / mskit 版本，与 requirements.txt 的 wheel URL 一致；升级时一起改。
+# 冒烟据此断言横幅——证明冻结产物带的确实是钉的这一版，
 # 而不只是「随便哪一版落了地」。
-MSUI_PINNED = "0.18.0"
+MSUI_PINNED = "0.19.0"
+MSKIT_PINNED = "0.3.0"
+
+
+def _config_store(target: Path) -> ConfigStore:
+    """基于 mskit.config.ConfigStore 构造原子写盘的配置存储。"""
+    return ConfigStore(
+        {"count": 0, "increment": CLICK_INCREMENT},
+        path=target / CONFIG_FILE_NAME,
+    )
+
+
+def _valid_increment(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def _valid_count(value: object) -> int:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return 0
+
+
+def sync_headless_ready(
+    target: Path | None,
+    *,
+    ready: bool,
+    summary: dict | None = None,
+) -> Path | None:
+    """按接入契约 §2.3 自动维护 ``MSLAUNCHPAD_DATA_DIR/headless.json`` 就绪文件。
+
+    - ``ready=True``：以原子方式写入 JSON 对象，宣告参数有效、允许定时无头运行；
+    - ``ready=False``：删除已有就绪文件（如恢复默认/清空参数后），防止客户端误触发定时任务。
+    """
+    if target is None:
+        return None
+    ready_path = target / HEADLESS_READY_NAME
+    if ready:
+        payload: dict[str, object] = {"ready": True}
+        if summary:
+            payload.update(summary)
+        return atomic_write_json(ready_path, payload)
+    ready_path.unlink(missing_ok=True)
+    return None
+
+
+@contextmanager
+def _state_lock(target: Path):
+    """跨进程串行化 CLI 状态读写（POSIX flock / Windows msvcrt）。"""
+    target.mkdir(parents=True, exist_ok=True)
+    lock_path = target / ".counter.lock"
+    with lock_path.open("a+b") as lock_file:
+        if sys.platform == "win32":
+            import msvcrt
+
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def _native_error(message: str) -> None:
@@ -274,20 +349,44 @@ class CounterApi:
     不会攒成一队 +N。
     """
 
-    def __init__(self, count: int = 0, runtime: Runtime | None = None) -> None:
+    def __init__(
+        self,
+        count: int | None = None,
+        runtime: Runtime | None = None,
+        *,
+        persist: bool = True,
+    ) -> None:
         self._runtime = runtime if runtime is not None else Runtime()
-        self._count = count
+        self._store = _config_store(self._runtime.data)
+        self._persist = persist
+        if count is None and persist:
+            saved = self._store.load()
+            self._count = _valid_count(saved.get("count", 0))
+            self._increment = _valid_increment(saved.get("increment")) or CLICK_INCREMENT
+        else:
+            self._count = 0 if count is None else int(count)
+            self._increment = CLICK_INCREMENT
         self._serial = _SafeSerializer(self._runtime)
 
     def _state(self) -> dict:
-        return {"count": self._count, "increment": CLICK_INCREMENT, "version": app_version()}
+        return {"count": self._count, "increment": self._increment, "version": app_version()}
+
+    def _persist_state(self, *, ready: bool = True) -> None:
+        if not self._persist:
+            return
+        self._store.save({"count": self._count, "increment": self._increment})
+        sync_headless_ready(
+            self._runtime.data,
+            ready=ready,
+            summary={"count": self._count, "increment": self._increment},
+        )
 
     def get_state(self) -> dict:
         """页面加载后取初始状态（计数 + 增量，按钮文字由页面从增量推导）。"""
         return self._safe("读取计数", self._state)
 
     def click(self) -> dict:
-        """点一次按钮：Python 侧计数 += CLICK_INCREMENT，返回新状态。"""
+        """点一次按钮：Python 侧计数 += increment，原子写盘并维护就绪文件。"""
 
         return self._safe("更新计数", lambda: self._change_count(1))
 
@@ -297,9 +396,22 @@ class CounterApi:
     def reset(self) -> dict:
         def clear():
             self._count = 0
+            self._persist_state(ready=True)
             self._runtime.runlog.info("计数已清零")
             return self._state()
         return self._safe("清零", clear)
+
+    def reset_defaults(self) -> dict:
+        """一键恢复默认配置：通过 ConfigStore.reset 原子写盘并清除 headless.json 就绪标记。"""
+        def restore():
+            defaults = self._store.reset() if self._persist else {"count": 0, "increment": CLICK_INCREMENT}
+            self._count = _valid_count(defaults.get("count", 0))
+            self._increment = _valid_increment(defaults.get("increment")) or CLICK_INCREMENT
+            if self._persist:
+                sync_headless_ready(self._runtime.data, ready=False)
+            self._runtime.runlog.info("已恢复默认配置")
+            return self._state()
+        return self._safe("恢复默认配置", restore)
 
     def get_log(self, since: int = 0) -> dict:
         # RunLog 自己线程安全，轮询不与业务抢 Serializer。
@@ -340,8 +452,10 @@ class CounterApi:
         return self._safe("导出诊断日志", lambda: {"ok": True, **self._runtime.export(reveal=True)})
 
     def _change_count(self, times: int) -> dict:
-        self._count += CLICK_INCREMENT * times
-        self._runtime.runlog.info(f"计数增加 {CLICK_INCREMENT * times}，当前计数 {self._count}")
+        delta = self._increment * times
+        self._count += delta
+        self._persist_state(ready=True)
+        self._runtime.runlog.info(f"计数增加 {delta}，当前计数 {self._count}")
         return self._state()
 
     def _click_many(self, times: int) -> dict:
@@ -408,7 +522,14 @@ def run_headless(runtime: Runtime | None = None) -> None:
             print(f"没有拿到数据目录（{TOOL_DATA_DIR_ENV}），这一趟不算数", file=sys.stderr)
             raise SystemExit(EXIT_NOT_CONFIGURED)
 
-        line = _append_run_log(target)
+        # 示范：无头模式读取与 GUI 同一份 ConfigStore 配置；若关键参数无效按契约 §2.4 退 3（未配置）。
+        saved = _config_store(target).load()
+        increment = _valid_increment(saved.get("increment", CLICK_INCREMENT))
+        if increment is None:
+            print("已保存的增量配置无效，请先打开计数器恢复默认或重新保存配置", file=sys.stderr)
+            raise SystemExit(EXIT_NOT_CONFIGURED)
+
+        line = _append_run_log(target) if increment == CLICK_INCREMENT else _append_run_log(target, increment=increment)
         runtime.runlog.info("定时任务已完成：" + line)
         print(f"Counter v{app_version()} 无头跑完一次：{line}")
     except SystemExit:
@@ -430,7 +551,7 @@ def _force_utf8_stdio() -> None:
             reconfigure(encoding="utf-8")
 
 
-def _append_run_log(target: Path) -> str:
+def _append_run_log(target: Path, *, increment: int = CLICK_INCREMENT) -> str:
     """把这一次运行追加进数据目录的 ``headless-runs.log``，返回写进去的那一行。
 
     样板用的「可核对的业务」：真跑过之后这个文件必然多一行。只看退出码分不出
@@ -438,7 +559,7 @@ def _append_run_log(target: Path) -> str:
     """
     target.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
-    line = f"{stamp} 增量 {CLICK_INCREMENT}"
+    line = f"{stamp} 增量 {increment}"
     with (target / HEADLESS_RUN_LOG_NAME).open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(line + "\n")
     return line
@@ -549,39 +670,25 @@ def _cli_parser():
     return parser
 
 
-def _read_count(db: sqlite3.Connection) -> int:
-    row = db.execute("SELECT count FROM counter WHERE id = 1").fetchone()
-    return int(row[0]) if row else 0
-
-
 def _current_count(target: Path | None) -> int:
     if target is None:
         return 0
-    path = target / "counter.sqlite3"
+    path = target / CONFIG_FILE_NAME
     if not path.exists():
         return 0
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        # 首次写入尚未提交时，已有数据库文件，但读者仍应看到初始计数。
-        exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='counter'").fetchone()
-        return _read_count(db) if exists else 0
+    return _valid_count(_config_store(target).load().get("count", 0))
 
 
 def _update_count(target: Path | None, times: int, runtime: Runtime) -> dict:
-    # reset 使用新计数器的初始状态；click 与 GUI 共用增量运算。
-    def change(count):
-        api = CounterApi(count, runtime)
+    # 无数据目录时仅内存演算、不落盘；有数据目录时通过 ConfigStore 原子写盘并加跨进程锁。
+    if target is None:
+        api = CounterApi(0, runtime, persist=False)
         state = api._click_many(times)["data"] if times else api.reset()["data"]
         return {key: state[key] for key in ("count", "increment")}
-
-    if target is None:
-        return change(0)
-    target.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(target / "counter.sqlite3")) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY, count TEXT NOT NULL)")
-        state = change(_read_count(db) if times else 0)
-        db.execute("INSERT OR REPLACE INTO counter VALUES (1, ?)", (str(state["count"]),))
-        return state
+    with _state_lock(target):
+        api = CounterApi(runtime=runtime, persist=True)
+        state = api._click_many(times)["data"] if times else api.reset()["data"]
+        return {key: state[key] for key in ("count", "increment")}
 
 
 def _cli_data(args, target: Path | None, runtime: Runtime) -> dict:

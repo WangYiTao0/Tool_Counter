@@ -90,7 +90,7 @@ def test_bridge_export_and_busy(tmp_path):
     assert isinstance(api.get_log(), dict)
 
 
-@pytest.mark.parametrize("method", ["export_log", "click", "get_state", "reset"])
+@pytest.mark.parametrize("method", ["export_log", "click", "get_state", "reset", "reset_defaults"])
 def test_bridge_failure_is_safe_and_persisted(tmp_path, monkeypatch, method):
     runtime = counter.Runtime(tmp_path)
     api = counter.CounterApi(runtime=runtime)

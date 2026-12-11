@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from counter import MSUI_PINNED
+from counter import MSKIT_PINNED, MSUI_PINNED
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -34,6 +34,6 @@ def test_requirements_pins_mskit_wheel():
     )
     m = re.search(r"/download/v([\d.]+)/mskit-([\d.]+)-py3-none-any\.whl$", line)
     assert m, f"requirements.txt 的 mkit 行不是钉版本 wheel URL：{line!r}"
-    assert m.group(1) == m.group(2) == "0.2.0", (
-        f"mskit 路径段 v{m.group(1)} / 文件名 {m.group(2)} 与预期 0.2.0 不一致"
+    assert m.group(1) == m.group(2) == MSKIT_PINNED, (
+        f"mskit 路径段 v{m.group(1)} / 文件名 {m.group(2)} 与 MSKIT_PINNED {MSKIT_PINNED} 不一致"
     )

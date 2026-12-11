@@ -418,7 +418,25 @@ def _restore_bridge_stubs(window: Any) -> None:
 def _check_runtime_basics(drive: SmokeDriver, window: Any, api: Any, version: str) -> None:
     shown = drive.wait_js(window, "document.querySelector('.app-version').textContent", f"v{version}")
     drive.check(shown == f"v{version}", f"页面版本不一致：{shown!r}")
+
+    window.evaluate_js("document.getElementById('help-btn').click()")
+    help_open = drive.wait_js(
+        window,
+        "(() => { const d = document.querySelector('[data-msui-help-dialog]');"
+        " return !!d && d.open && d.textContent.includes('使用步骤'); })()",
+        True,
+    )
+    drive.check(help_open is True, "点击帮助/更新按钮未打开帮助弹窗")
+    window.evaluate_js("window.msui && window.msui.closeHelpModal()")
+
     window.evaluate_js("document.getElementById('reset').click()")
+    confirm_open = drive.wait_js(
+        window,
+        "(() => { const d = document.querySelector('[data-msui-confirm-dialog]'); return !!d && d.open; })()",
+        True,
+    )
+    drive.check(confirm_open is True, "点击清零未弹出非阻塞确认弹窗")
+    window.evaluate_js("document.querySelector('[data-msui-confirm-ok]').click()")
     zero = drive.wait_js(window, "document.getElementById('count').textContent", "0")
     drive.check(zero == "0" and api.get_state()["data"]["count"] == 0, "清零未同步到页面与后端")
     logged = drive.wait_js(
@@ -427,6 +445,22 @@ def _check_runtime_basics(drive: SmokeDriver, window: Any, api: Any, version: st
         True,
     )
     drive.check(logged is True, "界面日志区未显示清零记录")
+
+    window.evaluate_js("document.getElementById('reset-defaults').click()")
+    restore_confirm = drive.wait_js(
+        window,
+        "(() => { const d = document.querySelector('[data-msui-confirm-dialog]'); return !!d && d.open; })()",
+        True,
+    )
+    drive.check(restore_confirm is True, "点击恢复默认未弹出非阻塞确认弹窗")
+    window.evaluate_js("document.querySelector('[data-msui-confirm-ok]').click()")
+    restored = drive.wait_js(
+        window,
+        "document.querySelector('[data-runlog-list]').textContent.includes('已恢复默认配置')",
+        True,
+    )
+    drive.check(restored is True, "界面日志区未显示恢复默认记录")
+
     window.evaluate_js("document.querySelector('[data-msui-export-log]').click()")
     exported = drive.wait_js(
         window,

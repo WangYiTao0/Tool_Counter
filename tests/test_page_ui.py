@@ -94,6 +94,7 @@ def test_layout_css_covers_focus_and_overflow_guards():
 
     for focus_sel in (
         ".theme-toggle:focus-visible",
+        ".counter-help-btn:focus-visible",
         ".counter-action:focus-visible",
         ".error-retry:focus-visible",
     ):
@@ -113,4 +114,31 @@ def test_layout_css_covers_focus_and_overflow_guards():
     )
     assert rules.get(".counter-readout", {}).get("overflow-wrap") == "anywhere", (
         ".counter-readout 必须声明 overflow-wrap: anywhere"
+    )
+
+
+def test_help_modal_and_nonblocking_confirm_wired_without_native_dialogs():
+    """页面引入 ui.js，顶栏提供帮助/更新弹窗入口，清零/恢复默认走 msui.confirmAction，严禁原生 alert/confirm。"""
+    html = (PAGES / "index.html").read_text(encoding="utf-8")
+    tags = _parse_index()
+
+    scripts = [attrs.get("src") for tag, attrs in tags if tag == "script" and attrs.get("src")]
+    assert "ui.js" in scripts, "pages/index.html 必须引入 ui.js"
+
+    help_tag, help_attrs = _by_id(tags, "help-btn")
+    assert help_tag == "button"
+    assert help_attrs.get("type") == "button"
+
+    defaults_tag, defaults_attrs = _by_id(tags, "reset-defaults")
+    assert defaults_tag == "button"
+    assert defaults_attrs.get("type") == "button"
+    assert "disabled" in defaults_attrs
+
+    assert "msui.openHelpModal(" in html
+    assert "msui.confirmAction(" in html
+    # 严禁原生阻塞 confirm() / alert()
+    inline_scripts = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", html, flags=re.DOTALL | re.IGNORECASE)
+    script_body = "\n".join(inline_scripts)
+    assert not re.search(r"\b(?:window\.)?(?:confirm|alert)\s*\(", script_body), (
+        "pages/index.html 严禁调用原生 confirm() 或 alert()"
     )

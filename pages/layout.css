@@ -15,7 +15,15 @@
 }
 
 .counter-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
   padding-right: var(--space-5);
+}
+
+.counter-help-btn {
+  margin-left: auto;
 }
 
 .counter-readout {
@@ -34,6 +42,7 @@
 }
 
 .theme-toggle:focus-visible,
+.counter-help-btn:focus-visible,
 .counter-action:focus-visible,
 .error-retry:focus-visible {
   outline: 2px solid var(--info);

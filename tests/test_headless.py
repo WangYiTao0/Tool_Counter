@@ -340,3 +340,32 @@ def test_headless_os_error_on_file_as_data_dir_exits_one(monkeypatch, tmp_path, 
     err = capsys.readouterr().err
     assert "Traceback" not in err
     assert "失败" in err and "diag" in err
+
+
+def test_headless_reads_persisted_increment_from_config(monkeypatch, tmp_path):
+    """无头模式复用 ConfigStore 持久化配置中的增量。"""
+    _no_window(monkeypatch)
+    counter._config_store(tmp_path).save({"count": 10, "increment": 7})
+    monkeypatch.setenv(counter.HEADLESS_SIGNAL_ENV, "1")
+    monkeypatch.setenv(counter.TOOL_DATA_DIR_ENV, str(tmp_path))
+
+    counter.main()
+
+    lines = (tmp_path / HEADLESS_RUN_LOG_NAME).read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert "增量 7" in lines[0]
+
+
+def test_headless_invalid_persisted_increment_exits_not_configured(monkeypatch, tmp_path, capsys):
+    """已保存配置的关键参数无效时，无头模式按契约 §2.4 退出码 3（未配置）。"""
+    _no_window(monkeypatch)
+    counter._config_store(tmp_path).save({"count": 0, "increment": 0})
+    monkeypatch.setenv(counter.HEADLESS_SIGNAL_ENV, "1")
+    monkeypatch.setenv(counter.TOOL_DATA_DIR_ENV, str(tmp_path))
+
+    with pytest.raises(SystemExit) as excinfo:
+        counter.main()
+
+    assert excinfo.value.code == counter.EXIT_NOT_CONFIGURED
+    assert not (tmp_path / HEADLESS_RUN_LOG_NAME).exists()
+    assert "无效" in capsys.readouterr().err

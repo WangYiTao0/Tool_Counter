@@ -93,3 +93,56 @@ def test_build_uses_repo_root_paths_independent_of_cwd(monkeypatch, tmp_path):
     assert str(REPO_ROOT / "Tool_Counter.spec") in captured["args"]
     assert str(REPO_ROOT / "dist") in captured["args"]
     assert str(REPO_ROOT / "build") in captured["args"]
+
+
+def test_atomic_persistence_and_headless_ready_lifecycle(tmp_path):
+    """点击原子写盘并维护 headless.json；重开读取同一份状态；恢复默认重置并清除就绪文件。"""
+    import json
+
+    runtime = counter.Runtime(tmp_path)
+    api = CounterApi(runtime=runtime)
+    config_file = tmp_path / counter.CONFIG_FILE_NAME
+    ready_file = tmp_path / counter.HEADLESS_READY_NAME
+
+    # 仅读取初始状态不写盘
+    assert api.get_state()["data"]["count"] == 0
+    assert not config_file.exists()
+    assert not ready_file.exists()
+
+    # 点击后原子落盘 config.json 并写入 headless.json
+    api.click()
+    assert config_file.is_file()
+    assert ready_file.is_file()
+    saved = json.loads(config_file.read_text(encoding="utf-8"))
+    assert saved == {"count": CLICK_INCREMENT, "increment": CLICK_INCREMENT}
+    ready_payload = json.loads(ready_file.read_text(encoding="utf-8"))
+    assert ready_payload["ready"] is True
+    assert ready_payload["count"] == CLICK_INCREMENT
+    assert ready_payload["increment"] == CLICK_INCREMENT
+    assert not list(tmp_path.glob("*.tmp"))
+
+    # 重新创建实例可自动恢复上次持久化计数
+    reloaded = CounterApi(runtime=runtime)
+    assert reloaded.get_state()["data"]["count"] == CLICK_INCREMENT
+
+    # 清零保持配置与 headless.json 就绪
+    reloaded.reset()
+    assert json.loads(config_file.read_text(encoding="utf-8"))["count"] == 0
+    assert ready_file.is_file()
+
+    # 手工模拟修改过自定义增量后，一键恢复默认配置应复原并删除 headless.json
+    counter._config_store(tmp_path).save({"count": 42, "increment": 9})
+    custom = CounterApi(runtime=runtime)
+    assert custom.get_state()["data"]["increment"] == 9
+    reply = custom.reset_defaults()
+    assert reply["busy"] is False
+    assert reply["data"]["count"] == 0
+    assert reply["data"]["increment"] == CLICK_INCREMENT
+    assert json.loads(config_file.read_text(encoding="utf-8")) == {
+        "count": 0,
+        "increment": CLICK_INCREMENT,
+    }
+    assert not ready_file.exists()
+
+    # 无数据目录时 sync_headless_ready 安全返回 None
+    assert counter.sync_headless_ready(None, ready=True) is None

@@ -25,8 +25,12 @@
   <link rel="stylesheet" href="layout.css">
 </head>
 <body>
-  <header class="counter-title"><h1>计数器</h1><span class="app-version" id="app-version" aria-label="应用版本">正在读取版本</span></header>
-  <p>点击按钮增加计数，清零可重新开始。</p>
+  <header class="counter-title">
+    <h1>计数器</h1>
+    <span class="app-version" id="app-version" aria-label="应用版本">正在读取版本</span>
+    <button class="ghost counter-help-btn" id="help-btn" type="button" data-msui-action="counter_help">帮助 / 更新</button>
+  </header>
+  <p>点击按钮增加计数，清零或恢复默认前会弹出非阻塞确认。</p>
   <!-- 当前计数是本页主角：挂 .display 即得居中 48px 大读数 -->
   <output class="display counter-readout" id="count" aria-label="当前计数" aria-live="polite" aria-atomic="true" aria-busy="true">…</output>
   <!-- .actions：按钮横排、间距走档；.center 让它对齐到主读数的正下方。 -->
@@ -34,7 +38,10 @@
     <!-- 按钮文字「+N」由 JS 从后端状态里的 increment 推导，发新版只改 Python 常量 -->
     <button class="primary counter-action" id="add" type="button" disabled aria-label="正在加载计数" data-msui-action="counter_add">+</button>
   </div>
-  <div class="actions center"><button id="reset" type="button" disabled data-msui-action="counter_reset">清零</button></div>
+  <div class="actions center">
+    <button id="reset" type="button" disabled data-msui-action="counter_reset">清零</button>
+    <button id="reset-defaults" type="button" disabled data-msui-action="counter_reset_defaults">恢复默认</button>
+  </div>
   <!-- 桥异常兜底提示：默认 hidden 收起，失败时给出原因与重试入口（绝不用 alert/confirm） -->
   <p class="notice error" id="error" role="alert" hidden>
     <span id="error-text"></span>
@@ -51,9 +58,12 @@
     <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
     <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
   </button>
+  <script src="ui.js"></script>
   <script>
     const countEl = document.getElementById("count");
     const resetBtn = document.getElementById("reset");
+    const resetDefaultsBtn = document.getElementById("reset-defaults");
+    const helpBtn = document.getElementById("help-btn");
     const addBtn = document.getElementById("add");
     const errorEl = document.getElementById("error");
     const errorTextEl = document.getElementById("error-text");
@@ -67,6 +77,7 @@
     let inFlight = false;
     let initTimer = null;
     let backoffTimer = null;
+    let currentVersion = "";
 
     function clearTimers() {
       if (initTimer !== null) {
@@ -82,6 +93,7 @@
     function syncControls() {
       addBtn.disabled = !ready || needsSync || inFlight;
       resetBtn.disabled = !ready || needsSync || inFlight;
+      resetDefaultsBtn.disabled = !ready || needsSync || inFlight;
       retryBtn.disabled = inFlight;
     }
 
@@ -92,7 +104,7 @@
 
     function showError(kind) {
       countEl.removeAttribute("aria-busy");
-      if (kind === "click" || kind === "reset") {
+      if (kind === "click" || kind === "reset" || kind === "reset_defaults") {
         needsSync = true;
         errorTextEl.textContent = "计数更新结果未确认，请先同步最新计数，确认后再继续点击。";
         retryBtn.textContent = "同步状态";
@@ -109,6 +121,7 @@
       clearTimers();
       clearError();
       countEl.textContent = String(state.count);
+      currentVersion = "v" + state.version;
       document.getElementById("app-version").textContent = "v" + state.version;
       countEl.removeAttribute("aria-busy");
       addBtn.textContent = "+" + state.increment;
@@ -142,8 +155,8 @@
     async function call(name, options) {
       const retryOnBusy = Boolean(options && options.retryOnBusy);
       const attempt = (options && options.attempt) || 0;
-      if (inFlight) return;
-      if ((name === "click" || name === "reset") && (!ready || needsSync)) return;
+      if (inFlight) return false;
+      if ((name === "click" || name === "reset" || name === "reset_defaults") && (!ready || needsSync)) return false;
       clearTimers();
       inFlight = true;
       if (!ready && name === "get_state") {
@@ -163,16 +176,18 @@
               backoffTimer = null;
               call("get_state", { retryOnBusy: true, attempt: attempt + 1 });
             }, delay);
-            return;
+            return false;
           }
           if (retryOnBusy) {
             showError("get_state");
           }
-          return;
+          return false;
         }
         render(parsed.data);
+        return true;
       } catch (_err) {
         showError(name);
+        return false;
       } finally {
         inFlight = false;
         syncControls();
@@ -183,7 +198,74 @@
       call("get_state", { retryOnBusy: true, attempt: 0 });
     }
 
-    resetBtn.addEventListener("click", () => call("reset"));
+    // 破坏性/重置操作经 msui.confirmAction 非阻塞确认后执行，严禁原生 confirm/alert。
+    async function confirmAndRun(actionName, confirmOpts, doneToast) {
+      if (inFlight || !ready || needsSync) return;
+      if (!window.msui || typeof window.msui.confirmAction !== "function") {
+        showError(actionName);
+        return;
+      }
+      const accepted = await window.msui.confirmAction(confirmOpts);
+      if (!accepted) return;
+      const ok = await call(actionName);
+      if (ok && doneToast && typeof window.msui.toast === "function") {
+        window.msui.toast(doneToast, "ok");
+      }
+    }
+
+    resetBtn.addEventListener("click", () => {
+      confirmAndRun(
+        "reset",
+        {
+          title: "确认清零计数？",
+          summary: "清零会将当前计数重置为 0，并原子保存到本地数据目录。",
+          details: ["当前计数：" + countEl.textContent, "增量配置保持不变"],
+          confirmLabel: "确认清零",
+          cancelLabel: "取消",
+          danger: true,
+        },
+        "计数已清零"
+      );
+    });
+
+    resetDefaultsBtn.addEventListener("click", () => {
+      confirmAndRun(
+        "reset_defaults",
+        {
+          title: "确认恢复默认配置？",
+          summary: "将把计数与增量步长恢复为出厂默认值，并清除定时任务就绪标记。",
+          details: [
+            "计数将归零，增量恢复为默认步长",
+            "定时任务需重新保存有效状态后再自动就绪",
+          ],
+          confirmLabel: "恢复默认",
+          cancelLabel: "取消",
+          danger: true,
+        },
+        "已恢复默认配置"
+      );
+    });
+
+    helpBtn.addEventListener("click", () => {
+      if (!window.msui || typeof window.msui.openHelpModal !== "function") return;
+      window.msui.openHelpModal({
+        title: "计数器使用说明与更新日志",
+        version: currentVersion || document.getElementById("app-version").textContent,
+        intro: "官方活样板应用，示范 mskit 原子写盘与配置存储、msui 非阻塞确认弹窗及无头定时就绪维护。",
+        steps: [
+          { title: "增加计数", desc: "点击主按钮「+N」即可累加计数，状态会自动原子写盘保存并维护定时就绪标记。" },
+          { title: "清零或恢复默认", desc: "点击「清零」归零计数；点击「恢复默认」恢复出厂默认配置并清除定时就绪标记，两者均经非阻塞弹窗确认。" },
+          { title: "日志与排障", desc: "底部运行日志区实时显示记录；遇到异常可点「导出诊断日志」生成脱敏压缩包。" },
+        ],
+        changelog: [
+          { title: "底座升级", desc: "升级至 mskit v0.3.0 与 msui v0.19.0。" },
+          { title: "原子写盘与配置管理", desc: "接入 ConfigStore / atomic_write_json 持久化，新增「恢复默认」与非阻塞二次确认。" },
+          { title: "帮助弹窗与无头就绪", desc: "顶栏新增「帮助 / 更新」说明入口，并按契约 §2.3 自动维护 headless.json 就绪文件。" },
+        ],
+        closeLabel: "我知道了",
+      });
+    });
+
     addBtn.addEventListener("click", () => call("click"));
     retryBtn.addEventListener("click", () => startSync());
 
