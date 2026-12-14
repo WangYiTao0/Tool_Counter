@@ -59,9 +59,8 @@ python counter.py diag --data-dir /tmp/counter-demo --out /tmp/counter-demo.zip 
   关窗即清，每次开窗都是浅色；
   `tests/test_style_gate.py` 的三条闸门盯着对比度（深浅两套）、游离色值、
   自有 css 不许重定义 base.css 选择器。
-- **图标**：`assets/make_icon.py` 一次生成 exe 用的 `assets/icon.ico`（四档，spec 的
-  EXE 挂上）和总程序工具列表用的 `assets/icon.png`（256×256，`miniprog.toml` 的
-  `icon` 指向它），两份入仓；`tests/test_icon_gate.py` 调 msui 的图标检查盯着。
+- **图标**：`assets/make_icon.py` 生成 exe 用的 `assets/icon.ico`（四档，spec 的
+  EXE 挂上），入仓即可；图标仅作小程序自身的 exe / 窗口图标，不在总程序工具列表展示。
 - **打包对 msui 零资源配置**：`Tool_Counter.spec` 的 `datas` 只声明本仓自己的
   `pages/` 与版本真源 `pyproject.toml`，msui 的样式与元数据由包自带 hook 收齐。
 - **无人值守冒烟**：`APP_SMOKE=1` 隐藏开窗、自动点一次按钮核对显示/样式/
