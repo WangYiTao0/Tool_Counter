@@ -184,3 +184,38 @@ def test_data_dir_named_double_dash_json_via_equals_stays_plain_text(tmp_path, m
     assert result.stderr == ""
     assert not result.stdout.lstrip().startswith("{")
     assert "data_dir: --json" in result.stdout
+
+
+def test_argparse_errors_are_translated_to_plain_chinese(cli):
+    """未知参数与缺少取值等 argparse 报错须转为中文提示，不裸露英文语法句。"""
+    unknown_err = cli("status", "--unknown-flag", "--json", code=2)
+    assert "无法识别的参数" in unknown_err
+    assert "unrecognized arguments" not in unknown_err
+
+    missing_val_err = cli("--json", "click", "--times", code=2)
+    assert "缺少取值" in missing_val_err
+    assert "expected one argument" not in missing_val_err
+
+    bad_cmd_err = cli("no-such-cmd", "--json", code=2)
+    assert "不支持的选项" in bad_cmd_err
+    assert "invalid choice" not in bad_cmd_err
+
+
+def test_cli_headless_run_acquires_state_lock(tmp_path, monkeypatch):
+    """CLI headless-run 在读取 config.json 与追加日志期间必须持有 _state_lock。"""
+    import counter
+
+    lock_targets: list[Path] = []
+    real_lock = counter._state_lock
+
+    @counter.contextmanager
+    def _spy_lock(target: Path):
+        lock_targets.append(target)
+        with real_lock(target):
+            yield
+
+    monkeypatch.setattr(counter, "_state_lock", _spy_lock)
+    rc = counter.run_cli(["headless-run", "--data-dir", str(tmp_path), "--json"])
+    assert rc == 0
+    assert lock_targets == [tmp_path]
+    assert (tmp_path / HEADLESS_RUN_LOG_NAME).is_file()

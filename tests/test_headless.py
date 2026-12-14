@@ -369,3 +369,33 @@ def test_headless_invalid_persisted_increment_exits_not_configured(monkeypatch, 
     assert excinfo.value.code == counter.EXIT_NOT_CONFIGURED
     assert not (tmp_path / HEADLESS_RUN_LOG_NAME).exists()
     assert "无效" in capsys.readouterr().err
+
+
+def test_headless_run_acquires_state_lock_around_config_and_log(monkeypatch, tmp_path):
+    """无头定时运行读取配置与追加日志时必须持有跨进程 _state_lock。"""
+    _no_window(monkeypatch)
+    events: list[str] = []
+    real_lock = counter._state_lock
+    real_append = counter._append_run_log
+
+    @counter.contextmanager
+    def _spy_lock(target: Path):
+        events.append(f"enter:{target}")
+        with real_lock(target):
+            try:
+                yield
+            finally:
+                events.append(f"exit:{target}")
+
+    def _spy_append(target: Path, **kwargs) -> str:
+        events.append("append")
+        return real_append(target, **kwargs)
+
+    monkeypatch.setattr(counter, "_state_lock", _spy_lock)
+    monkeypatch.setattr(counter, "_append_run_log", _spy_append)
+    monkeypatch.setenv(counter.HEADLESS_SIGNAL_ENV, "1")
+    monkeypatch.setenv(counter.TOOL_DATA_DIR_ENV, str(tmp_path))
+
+    counter.main()
+
+    assert events == [f"enter:{tmp_path}", "append", f"exit:{tmp_path}"]

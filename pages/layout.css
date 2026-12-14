@@ -5,7 +5,7 @@
       否则按钮实际离上沿是 --space-3 + --space-5，不在角上。
    2. .counter-title / .counter-readout / .counter-action / .error-retry：
       标题避让右上角主题按钮、超大计数换行防溢出、主操作按钮舒适点击热区、
-      行内重试按钮间距，以及在 msui 0.13.0 小窗下的键盘焦点环补齐。 */
+      行内重试按钮间距，以及在小窗下的键盘焦点环补齐。 */
 .theme-toggle {
   position: fixed;
   top: var(--space-3);
@@ -45,6 +45,6 @@
 .counter-help-btn:focus-visible,
 .counter-action:focus-visible,
 .error-retry:focus-visible {
-  outline: 2px solid var(--info);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
