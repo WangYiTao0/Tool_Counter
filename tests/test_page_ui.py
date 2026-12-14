@@ -102,7 +102,10 @@ def test_layout_css_covers_focus_and_overflow_guards():
         decls = rules[focus_sel]
         outline = decls.get("outline", "")
         assert visible_outline_re.fullmatch(outline), (
-            f"{focus_sel} 必须声明可见线型与 token 色的 outline（如 '2px solid var(--info)'），实测 {outline!r}"
+            f"{focus_sel} 必须声明可见线型与 token 色的 outline（如 '2px solid var(--focus-ring)'），实测 {outline!r}"
+        )
+        assert "var(--focus-ring)" in outline, (
+            f"{focus_sel} 应统一使用 var(--focus-ring)，实测 {outline!r}"
         )
         offset = decls.get("outline-offset", "")
         assert valid_offset_re.fullmatch(offset), (
@@ -142,3 +145,18 @@ def test_help_modal_and_nonblocking_confirm_wired_without_native_dialogs():
     assert not re.search(r"\b(?:window\.)?(?:confirm|alert)\s*\(", script_body), (
         "pages/index.html 严禁调用原生 confirm() 或 alert()"
     )
+
+
+def test_zoom_js_wired_and_user_copy_avoids_dev_jargon():
+    """页面引入 zoom.js 并绑定缩放快捷键，面向用户的文案避免研发黑话。"""
+    html = (PAGES / "index.html").read_text(encoding="utf-8")
+    tags = _parse_index()
+    scripts = [attrs.get("src") for tag, attrs in tags if tag == "script" and attrs.get("src")]
+    assert "zoom.js" in scripts, "pages/index.html 必须引入 zoom.js"
+    assert "msuiZoom.bindShortcuts(" in html
+
+    # 仅扫描页面文本与脚本字面量（排除 HTML/JS 注释）
+    no_comments = re.sub(r"<!--.*?-->", "", html, flags=re.DOTALL)
+    no_comments = re.sub(r"(?m)^\s*//.*$", "", no_comments)
+    for jargon in ("非阻塞确认", "原子写盘", "原子保存", "ConfigStore", "atomic_write_json", "headless.json", "契约 §2.3"):
+        assert jargon not in no_comments, f"面向业务用户的页面文案不应出现研发黑话：{jargon!r}"

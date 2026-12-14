@@ -114,8 +114,23 @@ jobs:
         shell: pwsh
         run: |
           $ver = "${{ github.ref_name }}" -replace '^v', ''
-          Compress-Archive -Path "${{ env.DIST_DIR }}\*" -DestinationPath "$env:TOOL_ID-$ver.zip"
-          (Get-FileHash "$env:TOOL_ID-$ver.zip" -Algorithm SHA256).Hash.ToLower() | Out-File "$env:TOOL_ID-$ver.zip.sha256"
+          $code = @'
+          import hashlib
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          dist_dir = Path(sys.argv[1])
+          zip_path = Path(sys.argv[2])
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for file in sorted(p for p in dist_dir.rglob("*") if p.is_file()):
+                  zf.write(file, file.relative_to(dist_dir).as_posix())
+          digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+          Path(f"{zip_path}.sha256").write_text(f"{digest}\n", encoding="utf-8", newline="\n")
+          print(f"已打包 {zip_path.name}（SHA256: {digest}）")
+          '@
+          $code | python -X utf8 - "${{ env.DIST_DIR }}" "$env:TOOL_ID-$ver.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # 元数据随产物一起传：catalog 生成器只读公开发布仓，靠 release 上这份
       # miniprog.toml 拿到 name / category / entry / schedulable，

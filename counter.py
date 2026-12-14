@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -535,26 +536,27 @@ def run_headless(runtime: Runtime | None = None) -> None:
         # 不发通知（什么都没坏，只是这次没跑）。退 0 是最坏的：客户端会记「成功」
         # 并清零错过计数，而这一趟什么都没做。
         if not single_instance.acquire(TOOL_ID):
-            print("已经有一个 Counter 在跑，这一趟不跑", file=sys.stderr)
+            print("已经有一个计数器正在运行，本次定时任务已跳过。", file=sys.stderr)
             raise SystemExit(EXIT_ALREADY_RUNNING)
 
         target = data_dir()
         if target is None:
             # 契约的退出码 3：**未配置**。不是失败——客户端记成「未配置」而不是
             # 「失败」，用户看到的提示是「请先打开小程序设置参数」。
-            print(f"没有拿到数据目录（{TOOL_DATA_DIR_ENV}），这一趟不算数", file=sys.stderr)
+            print(f"未获取到数据目录（缺少 {TOOL_DATA_DIR_ENV}），本次定时任务未执行，请先通过启动器打开一次计数器。", file=sys.stderr)
             raise SystemExit(EXIT_NOT_CONFIGURED)
 
-        # 示范：无头模式读取与 GUI 同一份 ConfigStore 配置；若关键参数无效按契约 §2.4 退 3（未配置）。
-        saved = _config_store(target).load()
-        increment = _valid_increment(saved.get("increment", CLICK_INCREMENT))
-        if increment is None:
-            print("已保存的增量配置无效，请先打开计数器恢复默认或重新保存配置", file=sys.stderr)
-            raise SystemExit(EXIT_NOT_CONFIGURED)
+        # 示范：无头模式在跨进程锁内读取与 GUI 同一份 ConfigStore 配置并追加记录；若关键参数无效按契约 §2.4 退 3（未配置）。
+        with _state_lock(target):
+            saved = _config_store(target).load()
+            increment = _valid_increment(saved.get("increment", CLICK_INCREMENT))
+            if increment is None:
+                print("已保存的增量配置无效，请先打开计数器恢复默认或重新保存配置", file=sys.stderr)
+                raise SystemExit(EXIT_NOT_CONFIGURED)
 
-        line = _append_run_log(target) if increment == CLICK_INCREMENT else _append_run_log(target, increment=increment)
+            line = _append_run_log(target) if increment == CLICK_INCREMENT else _append_run_log(target, increment=increment)
         runtime.runlog.info("定时任务已完成：" + line)
-        print(f"Counter v{app_version()} 无头跑完一次：{line}")
+        print(f"计数器 v{app_version()} 定时任务已完成：{line}")
     except SystemExit:
         raise
     except Exception as exc:
@@ -653,9 +655,31 @@ class _UsageError(ValueError):
     pass
 
 
+def _translate_argparse_error(message: str) -> str:
+    """将 argparse 常见英文报错翻译为业务可读中文提示。"""
+    text = str(message or "").strip()
+    if m := re.fullmatch(r"unrecognized arguments:\s*(.+)", text):
+        return f"存在无法识别的参数：{m.group(1)}"
+    if m := re.fullmatch(r"argument\s+(.+?):\s*expected one argument", text):
+        return f"参数 {m.group(1)} 缺少取值"
+    if m := re.fullmatch(r"argument\s+(.+?):\s*expected\s+(.+?)\s+arguments?", text):
+        return f"参数 {m.group(1)} 取值数量不正确"
+    if m := re.fullmatch(r"argument\s+(.+?):\s*invalid choice:\s*(.+?)\s*\(choose from\s*(.+)\)", text):
+        return f"不支持的选项 {m.group(2)}，可选值：{m.group(3)}"
+    if m := re.fullmatch(r"the following arguments are required:\s*(.+)", text):
+        return f"缺少必填参数：{m.group(1)}"
+    if m := re.fullmatch(r"argument\s+(.+?):\s*not allowed with argument\s+(.+)", text):
+        return f"参数 {m.group(1)} 不能与 {m.group(2)} 同时使用"
+    if m := re.fullmatch(r"argument\s+(.+?):\s*ignored explicit argument\s+(.+)", text):
+        return f"参数 {m.group(1)} 不接受额外取值 {m.group(2)}"
+    if any("\u4e00" <= ch <= "\u9fff" for ch in text):
+        return text
+    return "请检查命令和参数拼写"
+
+
 class _CliParser(argparse.ArgumentParser):
     def error(self, message):
-        raise _UsageError(f"参数有误（{message}），请查看 --help")
+        raise _UsageError(f"参数有误（{_translate_argparse_error(message)}），请查看 --help")
 
 
 def _cli_parser():
@@ -744,14 +768,15 @@ def _cli_data(args, target: Path | None, runtime: Runtime) -> dict:
     if args.command == "headless-run":
         if target is None:
             raise _MissingDataDir(f"缺少数据目录，请指定 --data-dir 或设置 {TOOL_DATA_DIR_ENV}")
-        if (target / CONFIG_FILE_NAME).exists():
-            saved = _config_store(target).load()
-            increment = _valid_increment(saved.get("increment", CLICK_INCREMENT))
-            if increment is None:
-                raise _MissingDataDir("已保存的增量配置无效，请先打开计数器恢复默认或重新保存配置")
-        else:
-            increment = CLICK_INCREMENT
-        line = _append_run_log(target) if increment == CLICK_INCREMENT else _append_run_log(target, increment=increment)
+        with _state_lock(target):
+            if (target / CONFIG_FILE_NAME).exists():
+                saved = _config_store(target).load()
+                increment = _valid_increment(saved.get("increment", CLICK_INCREMENT))
+                if increment is None:
+                    raise _MissingDataDir("已保存的增量配置无效，请先打开计数器恢复默认或重新保存配置")
+            else:
+                increment = CLICK_INCREMENT
+            line = _append_run_log(target) if increment == CLICK_INCREMENT else _append_run_log(target, increment=increment)
         runtime.runlog.info("无头任务已完成：" + line)
         return {"line": line, "log_path": str(target / HEADLESS_RUN_LOG_NAME)}
     if args.command == "reset":

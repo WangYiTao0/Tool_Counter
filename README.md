@@ -18,7 +18,7 @@
    三步启动与 `CounterApi` 桥、`pages/`、`tests/test_style_gate.py`。
 
 3. **mskit 后端底座契约**——见 [mskit README](https://github.com/WangYiTao0/mskit)。
-   本仓钉公开 wheel：mskit 0.1.0 + msui 0.17.0。
+   本仓钉公开 wheel：mskit 0.3.0 + msui 0.19.0。
 
 ## 四项基础功能
 
