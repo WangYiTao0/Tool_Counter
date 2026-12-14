@@ -1,4 +1,4 @@
-"""Counter 的图标生成（全家图标风格的可抄样板，照 msui README「图标」一节）——一次出两样：exe 用的 icon.ico（四档）与工具列表用的 icon.png（256×256）。
+"""Counter 的图标生成（全家图标风格的可抄样板，照 msui README「图标」一节）——只生成 exe 用的 icon.ico（四档）。
 
 全家风格：**品牌红圆角底板 + 白色简笔符号**。别的仓整份照抄，只改 ``draw_symbol``
 （画自己工具的符号），然后在仓根::
@@ -6,7 +6,7 @@
     pip install pillow          # 只在生成时用；不进 requirements、不进产物
     python assets/make_icon.py
 
-生成的两份文件入仓；spec 的 EXE(...) 挂 icon.ico，miniprog.toml 的 icon 指向 icon.png。
+生成的 icon.ico 入仓；spec 的 EXE(...) 挂 icon.ico。
 """
 
 from __future__ import annotations
@@ -41,8 +41,7 @@ def main() -> None:
     d.rounded_rectangle([8, 8, SIZE - 8, SIZE - 8], radius=56, fill=BRAND)  # 56/248 ≈ 22%
     draw_symbol(d)
     img.save(HERE / "icon.ico", sizes=ICO_LAYERS)
-    img.save(HERE / "icon.png", optimize=True)
-    print(f"icon -> {HERE / 'icon.ico'}, {HERE / 'icon.png'}")
+    print(f"icon -> {HERE / 'icon.ico'}")
 
 
 if __name__ == "__main__":
