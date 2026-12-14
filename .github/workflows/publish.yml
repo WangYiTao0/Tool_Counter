@@ -45,21 +45,25 @@ jobs:
       - name: Check tag matches version and miniprog.toml id
         shell: pwsh
         run: |
-          $tagVer = "${{ github.ref_name }}".TrimStart("v")
+          $rawTag = "${{ github.ref_name }}"
           $code = @'
           import sys
           import tomllib
           from pathlib import Path
 
+          raw_tag, tool_id = sys.argv[1], sys.argv[2]
           version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-          assert version == sys.argv[1], f"tag v{sys.argv[1]} 与 pyproject.toml 版本 {version} 不一致"
-          meta = tomllib.loads(Path("miniprog.toml").read_text(encoding="utf-8"))
-          assert meta["id"] == sys.argv[2], (
-              f"miniprog.toml id={meta['id']} 与 TOOL_ID={sys.argv[2]} 不一致"
+          expected_tag = f"v{version}"
+          assert raw_tag == expected_tag, (
+              f"tag {raw_tag!r} 与 pyproject.toml 版本真源期望的 {expected_tag!r} 不一致"
           )
-          print(f"版本与 ID 校对通过：v{sys.argv[1]} / id={sys.argv[2]}")
+          meta = tomllib.loads(Path("miniprog.toml").read_text(encoding="utf-8"))
+          assert meta["id"] == tool_id, (
+              f"miniprog.toml id={meta['id']} 与 TOOL_ID={tool_id} 不一致"
+          )
+          print(f"版本与 ID 校对通过：{expected_tag} / id={tool_id}")
           '@
-          $code | python -X utf8 - "$tagVer" "$env:TOOL_ID"
+          $code | python -X utf8 - "$rawTag" "$env:TOOL_ID"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install deps
@@ -109,7 +113,7 @@ jobs:
       - name: Zip + sha256
         shell: pwsh
         run: |
-          $ver = "${{ github.ref_name }}".TrimStart("v")
+          $ver = "${{ github.ref_name }}" -replace '^v', ''
           Compress-Archive -Path "${{ env.DIST_DIR }}\*" -DestinationPath "$env:TOOL_ID-$ver.zip"
           (Get-FileHash "$env:TOOL_ID-$ver.zip" -Algorithm SHA256).Hash.ToLower() | Out-File "$env:TOOL_ID-$ver.zip.sha256"
 
@@ -128,7 +132,7 @@ jobs:
           GH_TOKEN: ${{ secrets.DIST_PUBLISH_TOKEN }}   # 能写发布仓的细粒度 token
         shell: pwsh
         run: |
-          $ver = "${{ github.ref_name }}".TrimStart("v")
+          $ver = "${{ github.ref_name }}" -replace '^v', ''
           $tag = "$env:TOOL_ID-v$ver"
           gh release create $tag "$env:TOOL_ID-$ver.zip" "$env:TOOL_ID-$ver.zip.sha256" "miniprog.toml" `
             --repo ${{ env.DIST_REPO }} --title $tag --notes "auto-published" --prerelease
@@ -136,7 +140,7 @@ jobs:
       - name: 下一步（签 catalog → 测试 → 转正）
         shell: pwsh
         run: |
-          $ver = "${{ github.ref_name }}".TrimStart("v")
+          $ver = "${{ github.ref_name }}" -replace '^v', ''
           Write-Host "产物已发到 ${{ env.DIST_REPO }}，带预发布标记：这是测试版。"
           Write-Host "维护者签 catalog（mslaunchpad-publish）后，只有开了「开发者模式」的电脑能收到，业务电脑不受影响。"
           Write-Host "在真实环境测完后，维护者在 MSLaunchpad 仓里运行 mslaunchpad-promote $env:TOOL_ID $ver 转正，业务电脑下次打开才收到。"

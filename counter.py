@@ -693,13 +693,21 @@ def _cli_parser():
     return parser
 
 
-def _current_count(target: Path | None) -> int:
+def _current_state(target: Path | None) -> tuple[int, int]:
+    """读取持久化计数与步长；无数据目录或尚未落盘时返回默认 (0, CLICK_INCREMENT) 且不写盘。"""
     if target is None:
-        return 0
+        return 0, CLICK_INCREMENT
     path = target / CONFIG_FILE_NAME
     if not path.exists():
-        return 0
-    return _valid_count(_config_store(target).load().get("count", 0))
+        return 0, CLICK_INCREMENT
+    saved = _config_store(target).load()
+    count = _valid_count(saved.get("count", 0))
+    increment = _valid_increment(saved.get("increment")) or CLICK_INCREMENT
+    return count, increment
+
+
+def _current_count(target: Path | None) -> int:
+    return _current_state(target)[0]
 
 
 def _update_count(target: Path | None, times: int, runtime: Runtime) -> dict:
@@ -729,13 +737,21 @@ def _cli_data(args, target: Path | None, runtime: Runtime) -> dict:
                     lines = sum(1 for _ in log)
             except FileNotFoundError:
                 pass
-        return {"version": app_version(), "tool_id": TOOL_ID, "click_increment": CLICK_INCREMENT,
-                "count": _current_count(target), "data_dir": str(target) if target else None,
+        count, increment = _current_state(target)
+        return {"version": app_version(), "tool_id": TOOL_ID, "click_increment": increment,
+                "count": count, "data_dir": str(target) if target else None,
                 "headless_log_lines": lines}
     if args.command == "headless-run":
         if target is None:
             raise _MissingDataDir(f"缺少数据目录，请指定 --data-dir 或设置 {TOOL_DATA_DIR_ENV}")
-        line = _append_run_log(target)
+        if (target / CONFIG_FILE_NAME).exists():
+            saved = _config_store(target).load()
+            increment = _valid_increment(saved.get("increment", CLICK_INCREMENT))
+            if increment is None:
+                raise _MissingDataDir("已保存的增量配置无效，请先打开计数器恢复默认或重新保存配置")
+        else:
+            increment = CLICK_INCREMENT
+        line = _append_run_log(target) if increment == CLICK_INCREMENT else _append_run_log(target, increment=increment)
         runtime.runlog.info("无头任务已完成：" + line)
         return {"line": line, "log_path": str(target / HEADLESS_RUN_LOG_NAME)}
     if args.command == "reset":
@@ -783,14 +799,34 @@ def _restore_windowed_streams() -> None:
         setattr(sys, name, stream)
 
 
+_OPTIONS_WITH_VALUE = frozenset({"--data-dir", "--out", "--times"})
+
+
+def _has_json_flag(argv: list[str]) -> bool:
+    """在 parse_args 失败前判断命令行是否显式传入 --json 选项（跳过选项值及 `--` 后的参数）。"""
+    skip_next = False
+    for token in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if token == "--":
+            return False
+        if token == "--json":
+            return True
+        if token in _OPTIONS_WITH_VALUE:
+            skip_next = True
+    return False
+
+
 def run_cli(argv: list[str]) -> int:
-    json_mode = "--json" in argv
+    json_mode = _has_json_flag(argv)
     runtime = None
     hooks = None
     try:
         _restore_windowed_streams()
         _force_utf8_stdio()
         args = _cli_parser().parse_args(argv)
+        json_mode = bool(getattr(args, "json", False))
         if getattr(args, "help", False):
             help_text = args.help_parser.format_help()
             data = {"help": help_text}

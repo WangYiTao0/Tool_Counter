@@ -110,3 +110,77 @@ def test_concurrent_clicks(cli, tmp_path):
     with ThreadPoolExecutor(max_workers=4) as pool:
         counts = list(pool.map(click, range(8)))
     assert sorted(counts) == [n * CLICK_INCREMENT for n in range(1, 9)]
+
+
+def test_status_and_headless_run_respect_persisted_custom_increment(cli, tmp_path):
+    """CLI 的 status 与 headless-run 必须读取 config.json 中已保存的自定义步长，不硬编码默认步长。"""
+    import counter
+
+    target = tmp_path / "custom-step"
+    counter._config_store(target).save({"count": 14, "increment": 7})
+
+    status = cli("status", "--data-dir", target, "--json")
+    assert status["count"] == 14
+    assert status["click_increment"] == 7
+
+    run = cli("headless-run", "--data-dir", target, "--json")
+    assert "增量 7" in run["line"]
+    assert "增量 7" in (target / HEADLESS_RUN_LOG_NAME).read_text(encoding="utf-8")
+
+
+def test_cli_headless_run_rejects_invalid_persisted_increment(cli, tmp_path):
+    """持久化步长非法时，CLI headless-run 与无头入口一致退出码 3（未配置）。"""
+    import counter
+
+    target = tmp_path / "invalid-step"
+    counter._config_store(target).save({"count": 0, "increment": 0})
+
+    err = cli("headless-run", "--data-dir", target, "--json", code=counter.EXIT_NOT_CONFIGURED)
+    assert "无效" in err
+    assert not (target / HEADLESS_RUN_LOG_NAME).exists()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["status", "--", "--json"],
+        ["status", "--data-dir", "--json"],
+        ["diag", "--out", "--json"],
+        ["click", "--times", "--json"],
+    ],
+)
+def test_json_flag_is_not_triggered_by_option_values_or_positional_args(tmp_path, monkeypatch, argv):
+    """`--json` 出现在选项值位置或 `--` 之后时，不得误判为 JSON 输出模式。"""
+    monkeypatch.delenv("MSLAUNCHPAD_DATA_DIR", raising=False)
+    monkeypatch.setenv("MSLAUNCHPAD_SCHEDULED", "1")
+    monkeypatch.setenv("APP_SMOKE", "1")
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), *argv],
+        cwd=tmp_path,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert result.stdout == "", f"不应输出 JSON 到 stdout：{result.stdout!r}"
+    assert "参数有误" in result.stderr
+
+
+def test_data_dir_named_double_dash_json_via_equals_stays_plain_text(tmp_path, monkeypatch):
+    """通过 `--data-dir=--json` 传入名为 `--json` 的路径时，输出仍保持纯文本而非 JSON。"""
+    monkeypatch.delenv("MSLAUNCHPAD_DATA_DIR", raising=False)
+    monkeypatch.setenv("MSLAUNCHPAD_SCHEDULED", "1")
+    monkeypatch.setenv("APP_SMOKE", "1")
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "status", "--data-dir=--json"],
+        cwd=tmp_path,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result
+    assert result.stderr == ""
+    assert not result.stdout.lstrip().startswith("{")
+    assert "data_dir: --json" in result.stdout
