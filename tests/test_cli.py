@@ -219,3 +219,58 @@ def test_cli_headless_run_acquires_state_lock(tmp_path, monkeypatch):
     assert rc == 0
     assert lock_targets == [tmp_path]
     assert (tmp_path / HEADLESS_RUN_LOG_NAME).is_file()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("unrecognized arguments: --foo --bar", "存在无法识别的参数：--foo --bar"),
+        ("argument --times: expected one argument", "参数 --times 缺少取值"),
+        ("argument --pair: expected 2 arguments", "参数 --pair 取值数量不正确"),
+        (
+            "argument command: invalid choice: 'bad' (choose from 'status', 'click')",
+            "不支持的选项 'bad'，可选值：'status', 'click'",
+        ),
+        ("the following arguments are required: --data-dir", "缺少必填参数：--data-dir"),
+        ("argument --a: not allowed with argument --b", "参数 --a 不能与 --b 同时使用"),
+        ("argument --json: ignored explicit argument 'true'", "参数 --json 不接受额外取值 'true'"),
+        ("已存在的中文提示", "已存在的中文提示"),
+        ("some unknown english parser error", "请检查命令和参数拼写"),
+        ("", "请检查命令和参数拼写"),
+    ],
+)
+def test_translate_argparse_error_covers_all_branches(raw, expected):
+    """_translate_argparse_error 覆盖全部正则翻译分支、中文直通与英文兜底。"""
+    import counter
+
+    assert counter._translate_argparse_error(raw) == expected
+
+
+def test_cli_json_explicit_value_is_translated_to_chinese(cli):
+    """传入 --json=true 时，argparse 的 ignored explicit argument 报错应翻译为中文。"""
+    err = cli("status", "--json=true", code=2)
+    assert "不接受额外取值" in err
+    assert "ignored explicit argument" not in err
+
+
+def test_cli_reset_preserves_persisted_custom_increment(cli, tmp_path):
+    """CLI reset 清零计数时必须保留 config.json 中已保存的自定义步长，不回退默认值。"""
+    import counter
+
+    target = tmp_path / "custom-reset"
+    counter._config_store(target).save({"count": 21, "increment": 7})
+
+    assert cli("reset", "--data-dir", target, "--json") == {"count": 0, "increment": 7}
+    status = cli("status", "--data-dir", target, "--json")
+    assert status["count"] == 0
+    assert status["click_increment"] == 7
+    assert json.loads((target / counter.CONFIG_FILE_NAME).read_text(encoding="utf-8")) == {
+        "count": 0,
+        "increment": 7,
+    }
+    assert json.loads((target / counter.HEADLESS_READY_NAME).read_text(encoding="utf-8")) == {
+        "ready": True,
+        "count": 0,
+        "increment": 7,
+    }
+    assert cli("click", "--data-dir", target, "--json") == {"count": 7, "increment": 7, "times": 1}
