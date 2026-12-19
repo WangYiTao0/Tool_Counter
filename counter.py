@@ -385,8 +385,12 @@ class CounterApi:
         )
 
     def get_state(self) -> dict:
-        """页面加载后取初始状态（计数 + 增量，按钮文字由页面从增量推导）。"""
-        return self._safe("读取计数", self._state)
+        """读取当前状态：持久化模式下从磁盘同步权威计数与增量，避免与外部改动分叉。"""
+        def read():
+            if self._persist:
+                self._count, self._increment = self._load_persisted()
+            return self._state()
+        return self._safe("读取计数", read)
 
     def click(self) -> dict:
         """点一次按钮：Python 侧计数 += increment，原子写盘并维护就绪文件。"""

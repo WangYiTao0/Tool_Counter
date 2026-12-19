@@ -206,3 +206,62 @@ def test_disk_write_oserror_keeps_memory_count_unchanged(tmp_path, monkeypatch):
     assert defaults_reply["busy"] is False
     assert defaults_reply["data"]["ok"] is False
     assert api.get_state()["data"]["count"] == CLICK_INCREMENT
+
+
+def test_get_state_syncs_external_disk_changes(tmp_path):
+    """外部写盘更新计数与步长后，持久化模式 get_state 读回最新值；persist=False 保持纯内存。"""
+    runtime = counter.Runtime(tmp_path)
+    api = CounterApi(runtime=runtime)
+    assert api.click()["data"]["count"] == CLICK_INCREMENT
+
+    counter._config_store(tmp_path).save({"count": 42, "increment": 7})
+
+    reply = api.get_state()
+    assert reply["busy"] is False
+    assert reply["data"]["count"] == 42
+    assert reply["data"]["increment"] == 7
+
+    ephemeral = CounterApi(count=5, runtime=runtime, persist=False)
+    ephemeral_reply = ephemeral.get_state()
+    assert ephemeral_reply["busy"] is False
+    assert ephemeral_reply["data"]["count"] == 5
+    assert ephemeral_reply["data"]["increment"] == CLICK_INCREMENT
+
+
+def test_get_state_recovers_persisted_state_after_partial_write_failure(tmp_path, monkeypatch):
+    """config.json 落盘后 sync_headless_ready 失败时，get_state 应恢复磁盘权威真值。"""
+    import json
+
+    runtime = counter.Runtime(tmp_path)
+    api = CounterApi(runtime=runtime)
+
+    def _fail_ready(*args, **kwargs):
+        raise OSError("headless ready write failed")
+
+    monkeypatch.setattr(counter, "sync_headless_ready", _fail_ready)
+
+    click_reply = api.click()
+    assert click_reply["busy"] is False
+    assert click_reply["data"]["ok"] is False
+    saved = json.loads((tmp_path / counter.CONFIG_FILE_NAME).read_text(encoding="utf-8"))
+    assert saved["count"] == CLICK_INCREMENT
+
+    synced = api.get_state()
+    assert synced["busy"] is False
+    assert synced["data"]["count"] == CLICK_INCREMENT
+    assert synced["data"]["increment"] == CLICK_INCREMENT
+
+
+def test_get_state_on_empty_dir_performs_zero_disk_writes(tmp_path):
+    """空目录首次调用 get_state 返回默认状态，且不创建配置、就绪或锁文件。"""
+    empty_dir = tmp_path / "fresh"
+    api = CounterApi(runtime=counter.Runtime(empty_dir))
+
+    reply = api.get_state()
+    assert reply == {
+        "busy": False,
+        "data": {"count": 0, "increment": CLICK_INCREMENT, "version": __version__},
+    }
+    assert not (empty_dir / counter.CONFIG_FILE_NAME).exists()
+    assert not (empty_dir / counter.HEADLESS_READY_NAME).exists()
+    assert not (empty_dir / ".counter.lock").exists()
