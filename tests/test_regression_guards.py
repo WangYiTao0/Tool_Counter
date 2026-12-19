@@ -290,3 +290,63 @@ def test_module_getattr_frozen_page_dir_and_explicit_runtime_override(tmp_path, 
     assert runtime.data == explicit_dir
     assert runtime.logs == explicit_dir / "logs"
     assert not env_dir.exists()
+
+
+def test_runtime_failure_classifies_file_busy_and_chained_permission_errors(tmp_path):
+    """Runtime.failure 识别 FileBusyError、__cause__/__context__ 链式 PermissionError，且不泄露路径与类名。"""
+    from mskit.files import FileBusyError
+
+    runtime = counter.Runtime(tmp_path)
+    secret_path = tmp_path / "secret-folder" / "config.json"
+
+    # 1. 直接 FileBusyError
+    busy_reply = runtime.failure("保存配置", FileBusyError(secret_path))
+    assert busy_reply["ok"] is False
+    assert busy_reply["error"].startswith("保存配置失败：")
+    assert "没有写入权限或文件被占用" in busy_reply["error"]
+    assert "secret-folder" not in busy_reply["error"]
+    assert "FileBusyError" not in busy_reply["error"]
+
+    # 2. 显式 __cause__ 链式 PermissionError
+    try:
+        try:
+            raise PermissionError(str(secret_path))
+        except PermissionError as inner:
+            raise RuntimeError("outer-cause") from inner
+    except RuntimeError as chained_cause:
+        cause_reply = runtime.failure("写入状态", chained_cause)
+    assert "没有写入权限或文件被占用" in cause_reply["error"]
+    assert "secret-folder" not in cause_reply["error"]
+    assert "PermissionError" not in cause_reply["error"]
+    assert "RuntimeError" not in cause_reply["error"]
+
+    # 3. 隐式 __context__ 链式 PermissionError
+    try:
+        try:
+            raise PermissionError(str(secret_path))
+        except PermissionError:
+            raise OSError("outer-context")
+    except OSError as chained_context:
+        context_reply = runtime.failure("读取状态", chained_context)
+    assert "没有写入权限或文件被占用" in context_reply["error"]
+    assert "secret-folder" not in context_reply["error"]
+    assert "PermissionError" not in context_reply["error"]
+
+    # 4. 多层链式 FileBusyError
+    try:
+        try:
+            raise FileBusyError(secret_path)
+        except FileBusyError as busy:
+            raise ValueError("mid") from busy
+    except ValueError as nested_busy:
+        nested_reply = runtime.failure("更新状态", nested_busy)
+    assert "没有写入权限或文件被占用" in nested_reply["error"]
+
+    # 5. 非权限异常仍归类为运行环境异常，且循环引用异常链不死循环
+    e1 = ValueError("plain-error")
+    e2 = OSError("cycle-error")
+    e1.__cause__ = e2
+    e2.__cause__ = e1
+    plain_reply = runtime.failure("校验状态", e1)
+    assert "运行环境异常" in plain_reply["error"]
+    assert "没有写入权限" not in plain_reply["error"]
