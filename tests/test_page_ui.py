@@ -160,3 +160,45 @@ def test_zoom_js_wired_and_user_copy_avoids_dev_jargon():
     no_comments = re.sub(r"(?m)^\s*//.*$", "", no_comments)
     for jargon in ("非阻塞确认", "原子写盘", "原子保存", "ConfigStore", "atomic_write_json", "headless.json", "契约 §2.3"):
         assert jargon not in no_comments, f"面向业务用户的页面文案不应出现研发黑话：{jargon!r}"
+
+
+def test_footnote_block_spacing_and_runlog_aria_label():
+    """页脚 <small> 使用块级类名留出顶距不与日志框贴边，运行日志区具备 aria-label。"""
+    tags = _parse_index()
+    rules = _parse_css_rules((PAGES / "layout.css").read_text(encoding="utf-8"))
+
+    runlogs = [
+        attrs for tag, attrs in tags
+        if tag == "section" and "runlog" in (attrs.get("class") or "").split()
+    ]
+    assert runlogs, "pages/index.html 缺少 class='runlog' 的日志区 <section>"
+    assert (runlogs[0].get("aria-label") or "").strip(), "运行日志区 <section class='runlog'> 缺少非空 aria-label"
+
+    smalls = [attrs for tag, attrs in tags if tag == "small"]
+    assert smalls, "pages/index.html 缺少底部 <small> 说明"
+    classes = set((smalls[0].get("class") or "").split())
+    assert "counter-footnote" in classes, "底部 <small> 应挂 counter-footnote 类以生效块级顶距"
+
+    footnote_decls = rules.get(".counter-footnote", {})
+    assert footnote_decls.get("display") == "block", ".counter-footnote 必须声明 display: block"
+    assert re.fullmatch(r"var\(--space-[1-6]\)", footnote_decls.get("margin-top", "")), (
+        f".counter-footnote 必须使用 --space-* token 声明 margin-top，实测 {footnote_decls.get('margin-top')!r}"
+    )
+
+
+def test_error_state_version_fallback_backend_reason_and_busy_feedback():
+    """首屏失败时版本徽章回退文案、透传后端中文失败原因、确认操作遇忙有提示。"""
+    html = (PAGES / "index.html").read_text(encoding="utf-8")
+    inline_scripts = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", html, flags=re.DOTALL | re.IGNORECASE)
+    script_body = "\n".join(inline_scripts)
+
+    assert "版本暂不可用" in script_body, "首屏失败时版本徽章应回退为“版本暂不可用”"
+    assert "data.ok === false" in script_body and "data.error" in script_body, (
+        "parseStateReply 应识别后端 ok=false 并透传中文 error 字段"
+    )
+    assert "showError(name, parsed.error)" in script_body, (
+        "call() 应将后端返回的中文失败原因传给 showError()"
+    )
+    assert 'outcome === "busy"' in script_body and 'msui.toast(busyMsg, "warn")' in script_body, (
+        "弹窗确认后遇忙应通过 toast 给出明确提示"
+    )
