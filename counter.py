@@ -45,7 +45,7 @@ from pathlib import Path
 from mskit import single_instance
 from mskit.actionlog import ActionLog
 from mskit.config import ConfigStore
-from mskit.files import atomic_write_json
+from mskit.files import FileBusyError, atomic_write_json
 from mskit.paths import data_dir as kit_data_dir, logs_dir
 from mskit.runlog import RunLog
 from mskit.diag import default_diagnostic_zip_path, export_diagnostic_zip
@@ -190,6 +190,25 @@ def _notify_error(message: str, *, gui: bool = False) -> None:
             _native_error(message)
 
 
+def _is_permission_or_busy(exc: BaseException) -> bool:
+    """沿异常链识别权限不足或文件被占用（含 mskit.FileBusyError 与链式 PermissionError）。"""
+    stack: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        obj_id = id(cur)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if isinstance(cur, (PermissionError, FileBusyError)):
+            return True
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
+    return False
+
+
 CRASH_MESSAGE = (
     "程序启动或运行遇到异常，可能是文件访问受限或运行环境异常。"
     "已记录日志，请重新尝试；仍失败可运行 diag 导出诊断日志发给维护者。"
@@ -267,7 +286,7 @@ class Runtime:
 
     def failure(self, action: str, exc: Exception) -> dict:
         reason = ("目标位置没有写入权限或文件被占用，请换个位置重试"
-                  if isinstance(exc, PermissionError)
+                  if _is_permission_or_busy(exc)
                   else "可能是文件无法访问或运行环境异常，请重试")
         message = f"{action}失败：{reason}；仍失败可运行 diag 导出诊断日志发给维护者。"
         self._technical_log.error(f"{message}\n{''.join(traceback.format_exception(exc))}")
@@ -396,20 +415,21 @@ class CounterApi:
     def _safe(self, action, operation) -> dict:
         return self._serial.run(operation, action=action)
 
+    def _reset_count(self) -> dict:
+        if self._persist:
+            with _state_lock(self._runtime.data):
+                _, base_increment = self._load_persisted()
+                new_count = 0
+                self._save_persisted(new_count, base_increment, ready=True)
+            self._count = new_count
+            self._increment = base_increment
+        else:
+            self._count = 0
+        self._runtime.runlog.info("计数已清零")
+        return self._state()
+
     def reset(self) -> dict:
-        def clear():
-            if self._persist:
-                with _state_lock(self._runtime.data):
-                    _, base_increment = self._load_persisted()
-                    new_count = 0
-                    self._save_persisted(new_count, base_increment, ready=True)
-                self._count = new_count
-                self._increment = base_increment
-            else:
-                self._count = 0
-            self._runtime.runlog.info("计数已清零")
-            return self._state()
-        return self._safe("清零", clear)
+        return self._safe("清零", self._reset_count)
 
     def reset_defaults(self) -> dict:
         """一键恢复默认配置：通过 ConfigStore.reset 原子写盘并清除 headless.json 就绪标记。"""
@@ -736,14 +756,8 @@ def _current_count(target: Path | None) -> int:
 
 def _update_count(target: Path | None, times: int, runtime: Runtime) -> dict:
     # 无数据目录时仅内存演算、不落盘；有数据目录时由 CounterApi 在跨进程锁内完成原子写盘。
-    if target is None:
-        api = CounterApi(0, runtime, persist=False)
-        state = api._click_many(times)["data"] if times else api.reset()["data"]
-        return {key: state[key] for key in ("count", "increment")}
-    api = CounterApi(runtime=runtime, persist=True)
-    state = api._click_many(times)["data"] if times else api.reset()["data"]
-    if state.get("ok") is False:
-        raise RuntimeError(state.get("error", "更新计数失败"))
+    api = CounterApi(0, runtime, persist=False) if target is None else CounterApi(runtime=runtime, persist=True)
+    state = api._change_count(times) if times else api._reset_count()
     return {key: state[key] for key in ("count", "increment")}
 
 
