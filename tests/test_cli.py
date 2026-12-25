@@ -219,3 +219,73 @@ def test_cli_headless_run_acquires_state_lock(tmp_path, monkeypatch):
     assert rc == 0
     assert lock_targets == [tmp_path]
     assert (tmp_path / HEADLESS_RUN_LOG_NAME).is_file()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os := __import__("os"), "geteuid") and os.geteuid() == 0),
+    reason="POSIX 非 root 环境才可通过 chmod 0o555 构造真实只读目录",
+)
+@pytest.mark.parametrize("command", ["click", "reset"])
+def test_cli_readonly_dir_click_and_reset_report_permission_and_log_once(cli, tmp_path, command):
+    """只读目录执行 CLI click/reset 须输出中文权限原因、保留执行失败前缀，且不重复记两条失败日志。"""
+    ro_dir = tmp_path / "ro-secret-dir"
+    (ro_dir / "logs").mkdir(parents=True)
+    ro_dir.chmod(0o555)
+    try:
+        err = cli(command, "--data-dir", ro_dir, "--json", code=1)
+    finally:
+        ro_dir.chmod(0o755)
+
+    assert err.startswith("执行失败：")
+    assert "没有写入权限或文件被占用" in err
+    assert "ro-secret-dir" not in err and str(ro_dir) not in err
+    assert all(
+        name not in err for name in ("PermissionError", "FileBusyError", "RuntimeError", "OSError")
+    )
+
+    log_text = "\n".join(p.read_text(encoding="utf-8") for p in sorted((ro_dir / "logs").glob("*.log")))
+    assert "更新计数失败" not in log_text and "清零失败" not in log_text
+    assert log_text.count("Traceback") == 1
+    assert log_text.count("[失败]") == 2
+
+
+@pytest.mark.parametrize("command", ["click", "reset"])
+def test_cli_file_busy_error_reports_permission_and_single_runlog_error(
+    tmp_path, monkeypatch, capsys, command
+):
+    """文件被占用时 CLI click/reset 保留执行失败前缀、中文权限原因，且 runlog 只记 1 条失败。"""
+    import counter
+    from mskit.files import FileBusyError
+
+    created_runtimes: list[counter.Runtime] = []
+    real_runtime = counter.Runtime
+
+    def _capture_runtime(target=None):
+        rt = real_runtime(target)
+        created_runtimes.append(rt)
+        return rt
+
+    def _raise_busy(self, *args, **kwargs):
+        raise FileBusyError(tmp_path / "secret-dir" / "config.json")
+
+    monkeypatch.setattr(counter, "Runtime", _capture_runtime)
+    monkeypatch.setattr(counter.CounterApi, "_save_persisted", _raise_busy)
+
+    rc = counter.run_cli([command, "--data-dir", str(tmp_path), "--json"])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert len(captured.out.splitlines()) == 1
+    reply = json.loads(captured.out)
+    assert reply == {"ok": False, "error": reply["error"]}
+    err = reply["error"]
+    assert err.startswith("执行失败：")
+    assert "没有写入权限或文件被占用" in err
+    assert "secret-dir" not in err and "config.json" not in err
+    assert "FileBusyError" not in err and "RuntimeError" not in err
+    assert "diag" in captured.err
+
+    assert len(created_runtimes) == 1
+    lines = created_runtimes[0].runlog.since(0)["lines"]
+    error_lines = [entry for entry in lines if entry.get("level") == "error"]
+    assert len(error_lines) == 1
+    assert error_lines[0]["text"] == err
