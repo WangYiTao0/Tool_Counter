@@ -48,11 +48,11 @@
     <span id="error-text"></span>
     <button class="error-retry" id="retry" type="button" data-msui-action="counter_retry">重试</button>
   </p>
-  <section class="runlog" data-runlog="get_log">
+  <section class="runlog" data-runlog="get_log" aria-label="运行日志">
     <div class="eyebrow"><span class="t">运行日志</span><span class="n" data-runlog-count></span><span class="grow"></span><button type="button" data-msui-export-log>导出诊断日志</button><button type="button" data-runlog-clear>清空显示</button><button type="button" data-runlog-toggle aria-expanded="true">折叠</button></div>
     <div class="runlog-list" data-runlog-list></div>
   </section>
-  <small>MSLaunchpad 官方计数器样板小程序。</small>
+  <small class="counter-footnote">MSLaunchpad 官方计数器样板小程序。</small>
   <!-- 深 / 浅主题切换：msui 标准按钮，点击由 theme.js 接管；.theme-toggle 只管
        fixed 钉在右上角、不占文档流（layout.css）。深色下显示太阳、浅色下显示月亮 -->
   <button class="icon theme-toggle" type="button" data-theme-toggle aria-label="切换深色 / 浅色">
@@ -62,6 +62,7 @@
   <script src="ui.js"></script>
   <script>
     const countEl = document.getElementById("count");
+    const versionEl = document.getElementById("app-version");
     const resetBtn = document.getElementById("reset");
     const resetDefaultsBtn = document.getElementById("reset-defaults");
     const helpBtn = document.getElementById("help-btn");
@@ -103,14 +104,21 @@
       errorTextEl.textContent = "";
     }
 
-    function showError(kind) {
+    function showError(kind, detail) {
       countEl.removeAttribute("aria-busy");
+      if (!currentVersion) {
+        versionEl.textContent = "版本暂不可用";
+      }
+      const reason = typeof detail === "string" ? detail.trim() : "";
       if (kind === "click" || kind === "reset" || kind === "reset_defaults") {
         needsSync = true;
-        errorTextEl.textContent = "计数更新结果未确认，请先同步最新计数，确认后再继续点击。";
+        errorTextEl.textContent = reason
+          ? reason + " 请先点击“同步状态”核对最新计数。"
+          : "计数更新结果未确认，请先同步最新计数，确认后再继续点击。";
         retryBtn.textContent = "同步状态";
       } else {
-        errorTextEl.textContent = "暂时读不到当前计数，程序可能仍在启动或响应异常。请点“重试”；若多次失败，请关闭窗口后重新打开。";
+        errorTextEl.textContent = reason
+          || "暂时读不到当前计数，程序可能仍在启动或响应异常。请点“重试”；若多次失败，请关闭窗口后重新打开。";
         retryBtn.textContent = "重试";
       }
       errorEl.hidden = false;
@@ -122,8 +130,12 @@
       clearTimers();
       clearError();
       countEl.textContent = String(state.count);
-      currentVersion = "v" + state.version;
-      document.getElementById("app-version").textContent = "v" + state.version;
+      if (typeof state.version === "string" && state.version.trim()) {
+        currentVersion = "v" + state.version;
+        versionEl.textContent = "v" + state.version;
+      } else if (!currentVersion) {
+        versionEl.textContent = "版本暂不可用";
+      }
       countEl.removeAttribute("aria-busy");
       addBtn.textContent = "+" + state.increment;
       addBtn.setAttribute("aria-label", "计数加 " + state.increment);
@@ -134,19 +146,23 @@
         throw new Error("invalid bridge reply");
       }
       if (reply.busy === true) {
-        return { busy: true, data: null };
+        return { busy: true, data: null, error: "" };
       }
       const data = reply.data;
+      if (!data || typeof data !== "object" || Array.isArray(data)) {
+        throw new Error("invalid state payload");
+      }
+      if (data.ok === false) {
+        const msg = typeof data.error === "string" ? data.error.trim() : "";
+        return { busy: false, data: null, error: msg || "操作未能完成，请重试。" };
+      }
       if (
-        !data ||
-        typeof data !== "object" ||
-        Array.isArray(data) ||
         !Number.isInteger(data.count) ||
         !Number.isInteger(data.increment)
       ) {
         throw new Error("invalid state payload");
       }
-      return { busy: false, data };
+      return { busy: false, data, error: "" };
     }
 
     // 应答是 msui.bridge.Serializer 的信封：
@@ -156,12 +172,15 @@
     async function call(name, options) {
       const retryOnBusy = Boolean(options && options.retryOnBusy);
       const attempt = (options && options.attempt) || 0;
-      if (inFlight) return false;
-      if ((name === "click" || name === "reset" || name === "reset_defaults") && (!ready || needsSync)) return false;
+      if (inFlight) return "busy";
+      if ((name === "click" || name === "reset" || name === "reset_defaults") && (!ready || needsSync)) return "blocked";
       clearTimers();
       inFlight = true;
       if (!ready && name === "get_state") {
         countEl.setAttribute("aria-busy", "true");
+        if (!currentVersion) {
+          versionEl.textContent = "正在读取版本";
+        }
       }
       syncControls();
       try {
@@ -177,18 +196,22 @@
               backoffTimer = null;
               call("get_state", { retryOnBusy: true, attempt: attempt + 1 });
             }, delay);
-            return false;
+            return "busy";
           }
           if (retryOnBusy) {
             showError("get_state");
           }
-          return false;
+          return "busy";
+        }
+        if (parsed.error) {
+          showError(name, parsed.error);
+          return "error";
         }
         render(parsed.data);
-        return true;
+        return "ok";
       } catch (_err) {
         showError(name);
-        return false;
+        return "error";
       } finally {
         inFlight = false;
         syncControls();
@@ -208,9 +231,16 @@
       }
       const accepted = await window.msui.confirmAction(confirmOpts);
       if (!accepted) return;
-      const ok = await call(actionName);
-      if (ok && doneToast && typeof window.msui.toast === "function") {
+      const outcome = await call(actionName);
+      if (outcome === "ok" && doneToast && typeof window.msui.toast === "function") {
         window.msui.toast(doneToast, "ok");
+      } else if (outcome === "busy") {
+        const busyMsg = "当前有操作正在处理，请稍后再试。";
+        if (window.msui && typeof window.msui.toast === "function") {
+          window.msui.toast(busyMsg, "warn");
+        } else {
+          showError("busy", busyMsg);
+        }
       }
     }
 
@@ -251,7 +281,7 @@
       if (!window.msui || typeof window.msui.openHelpModal !== "function") return;
       window.msui.openHelpModal({
         title: "计数器使用说明与更新日志",
-        version: currentVersion || document.getElementById("app-version").textContent,
+        version: currentVersion || versionEl.textContent,
         intro: "用于快速计数的小程序，自动保存当前计数，并支持定时自动记录与一键导出诊断日志。",
         steps: [
           { title: "增加计数", desc: "点击主按钮「+N」即可累加计数，系统会自动保存结果并标记为可参与定时运行。" },
